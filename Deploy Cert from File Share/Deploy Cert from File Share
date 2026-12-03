@@ -1,0 +1,116 @@
+<#
+.SYNOPSIS
+    Copies a PFX certificate from a file share and imports it into a Windows certificate store.
+
+.DESCRIPTION
+    - Copies the PFX to a unique temp folder on the local machine
+    - Reads the certificate thumbprint and skips the import if it is already installed
+    - Imports the PFX into the chosen certificate store
+    - Always removes the local copy of the PFX when finished
+    - Returns exit code 0 on success (including "already installed") and 1 on any failure,
+      so RMM tools such as NinjaOne report failures correctly
+
+    Values can be supplied as parameters or, if a parameter is not given, as
+    environment variables (which is how NinjaOne Script Variables are exposed):
+
+        Parameter           Environment variable
+        -FileShare          fileShare
+        -CertFileName       certFileName
+        -Password           certPassword
+        -CertStoreLocation  certStoreLocation
+
+.PARAMETER FileShare
+    UNC path to the folder holding the certificate, e.g. \\server\certificates
+
+.PARAMETER CertFileName
+    File name of the PFX, e.g. my-certificate.pfx
+
+.PARAMETER Password
+    Password protecting the PFX. Leave empty only if the PFX has no password.
+    Do not hardcode this in the script; pass it in at run time.
+
+.PARAMETER CertStoreLocation
+    Target store. Defaults to Cert:\LocalMachine\My (Personal, computer account).
+    Other examples: Cert:\LocalMachine\WebHosting, Cert:\CurrentUser\My
+
+.EXAMPLE
+    .\Deploy-Certificate.ps1 -FileShare "\\fs01\certs" -CertFileName "web.pfx" -Password "P@ssw0rd"
+
+.EXAMPLE
+    # NinjaOne: create Script Variables named fileShare, certFileName, certPassword
+    # (and optionally certStoreLocation), then run the script with no parameters.
+#>
+[CmdletBinding()]
+param(
+    [string]$FileShare,
+    [string]$CertFileName,
+    [string]$Password,
+    [string]$CertStoreLocation
+)
+
+# Fall back to environment variables (NinjaOne Script Variables) when parameters are not supplied
+if (-not $FileShare)         { $FileShare         = $env:fileShare }
+if (-not $CertFileName)      { $CertFileName      = $env:certFileName }
+if (-not $Password)          { $Password          = $env:certPassword }
+if (-not $CertStoreLocation) { $CertStoreLocation = $env:certStoreLocation }
+if (-not $CertStoreLocation) { $CertStoreLocation = 'Cert:\LocalMachine\My' }
+
+# Validate input
+$missing = @()
+if (-not $FileShare)    { $missing += 'FileShare' }
+if (-not $CertFileName) { $missing += 'CertFileName' }
+if ($missing.Count -gt 0) {
+    Write-Error "Missing required value(s): $($missing -join ', ')"
+    exit 1
+}
+
+if ($CertStoreLocation -notmatch '^Cert:\\(LocalMachine|CurrentUser)\\\w+$') {
+    Write-Error "Invalid CertStoreLocation '$CertStoreLocation'. Expected something like Cert:\LocalMachine\My"
+    exit 1
+}
+
+# Build paths
+$sourcePath = Join-Path $FileShare $CertFileName
+$tempDir    = Join-Path $env:TEMP ("CertDeploy-" + [guid]::NewGuid().ToString('N'))
+$localPath  = Join-Path $tempDir $CertFileName
+$exitCode   = 0
+
+# Only pass -Password to the cmdlets when one was provided
+$pwdArgs = @{}
+if ($Password) {
+    $pwdArgs['Password'] = ConvertTo-SecureString -String $Password -AsPlainText -Force
+}
+
+try {
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Certificate file not found or file share not reachable: $sourcePath"
+    }
+
+    New-Item -ItemType Directory -Path $tempDir -Force -ErrorAction Stop | Out-Null
+    Copy-Item -LiteralPath $sourcePath -Destination $localPath -ErrorAction Stop
+    Write-Output "Certificate copied from file share to temporary location."
+
+    # Check whether this exact certificate is already installed
+    $pfxData    = Get-PfxData -FilePath $localPath @pwdArgs -ErrorAction Stop
+    $thumbprint = $pfxData.EndEntityCertificateList[0].Thumbprint
+
+    if (Test-Path -LiteralPath (Join-Path $CertStoreLocation $thumbprint)) {
+        Write-Output "Certificate $thumbprint is already installed in $CertStoreLocation. Nothing to do."
+    }
+    else {
+        Import-PfxCertificate -FilePath $localPath -CertStoreLocation $CertStoreLocation @pwdArgs -ErrorAction Stop | Out-Null
+        Write-Output "Certificate $thumbprint imported successfully to $CertStoreLocation."
+    }
+}
+catch {
+    Write-Error "Failed to deploy certificate: $($_.Exception.Message)"
+    $exitCode = 1
+}
+finally {
+    # Always remove the local copy of the PFX
+    if (Test-Path -LiteralPath $tempDir) {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+exit $exitCode
