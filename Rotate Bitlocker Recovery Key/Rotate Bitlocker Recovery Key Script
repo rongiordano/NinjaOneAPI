@@ -1,0 +1,136 @@
+# ============================================================
+# Rotate-BitLockerKey.ps1
+# Rotates the BitLocker recovery key on all encrypted drives,
+# backs up the new key to Active Directory and/or Azure AD,
+# and optionally writes the new recovery key ID to a
+# NinjaOne custom field.
+#
+# Run as: SYSTEM
+# Requires: Windows 10/11 or Server 2016+, BitLocker enabled
+# ============================================================
+
+$ErrorActionPreference = "Stop"
+
+# â”€â”€ Configuration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Set to $true to back up new key to Azure AD (Entra ID)
+$BackupToAzureAD = $true
+
+# Set to $true to back up new key to on-prem Active Directory
+$BackupToAD = $false
+
+# Set to $true to write new Recovery Key ID to a NinjaOne custom field
+$WriteToNinja = $false
+$NinjaFieldName = "bitlockerKeyId"
+# â”€â”€ End Configuration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $color = switch ($Level) {
+        "INFO"    { "Cyan" }
+        "SUCCESS" { "Green" }
+        "WARN"    { "Yellow" }
+        "ERROR"   { "Red" }
+        default   { "White" }
+    }
+    Write-Host "[$ts] [$Level] $Message" -ForegroundColor $color
+}
+
+# â”€â”€ Check BitLocker module â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) {
+    Write-Log "BitLocker module not available on this system." "ERROR"
+    exit 1
+}
+
+# â”€â”€ Get all BitLocker-protected volumes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+$volumes = Get-BitLockerVolume | Where-Object {
+    $_.ProtectionStatus -eq "On" -or $_.VolumeStatus -eq "FullyEncrypted"
+}
+
+if (-not $volumes) {
+    Write-Log "No BitLocker-protected volumes found. Exiting." "WARN"
+    exit 0
+}
+
+Write-Log "Found $($volumes.Count) BitLocker-protected volume(s)."
+
+foreach ($vol in $volumes) {
+    $drive = $vol.MountPoint
+    Write-Log "Processing drive: $drive"
+
+    try {
+        # â”€â”€ Get current recovery key protectors â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        $keyProtectors = $vol.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "RecoveryPassword"
+        }
+
+        if (-not $keyProtectors) {
+            Write-Log "No recovery password protector found on $drive. Adding one..." "WARN"
+            Add-BitLockerKeyProtector -MountPoint $drive -RecoveryPasswordProtector | Out-Null
+            $keyProtectors = (Get-BitLockerVolume -MountPoint $drive).KeyProtector | Where-Object {
+                $_.KeyProtectorType -eq "RecoveryPassword"
+            }
+        }
+
+        # â”€â”€ Remove old recovery key protectors â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        foreach ($old in $keyProtectors) {
+            Write-Log "Removing old recovery key ID: $($old.KeyProtectorId)"
+            Remove-BitLockerKeyProtector -MountPoint $drive -KeyProtectorId $old.KeyProtectorId | Out-Null
+        }
+
+        # â”€â”€ Add new recovery key protector â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        Write-Log "Generating new recovery key for $drive..."
+        Add-BitLockerKeyProtector -MountPoint $drive -RecoveryPasswordProtector | Out-Null
+
+        # Re-fetch to get the new key details
+        $newVol       = Get-BitLockerVolume -MountPoint $drive
+        $newProtector = $newVol.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "RecoveryPassword"
+        } | Select-Object -First 1
+
+        if (-not $newProtector) {
+            Write-Log "Failed to retrieve new key protector for $drive." "ERROR"
+            continue
+        }
+
+        Write-Log "New Recovery Key ID : $($newProtector.KeyProtectorId)" "SUCCESS"
+        Write-Log "New Recovery Password: $($newProtector.RecoveryPassword)" "SUCCESS"
+
+        # â”€â”€ Back up to Azure AD (Entra ID) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        if ($BackupToAzureAD) {
+            try {
+                BackupToAAD-BitLockerKeyProtector -MountPoint $drive `
+                    -KeyProtectorId $newProtector.KeyProtectorId
+                Write-Log "Recovery key backed up to Azure AD successfully." "SUCCESS"
+            } catch {
+                Write-Log "Azure AD backup failed: $_" "WARN"
+            }
+        }
+
+        # â”€â”€ Back up to Active Directory â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        if ($BackupToAD) {
+            try {
+                Backup-BitLockerKeyProtector -MountPoint $drive `
+                    -KeyProtectorId $newProtector.KeyProtectorId
+                Write-Log "Recovery key backed up to Active Directory successfully." "SUCCESS"
+            } catch {
+                Write-Log "Active Directory backup failed: $_" "WARN"
+            }
+        }
+
+        # â”€â”€ Write key ID to NinjaOne custom field â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        if ($WriteToNinja) {
+            try {
+                Ninja-Property-Set $NinjaFieldName $newProtector.KeyProtectorId
+                Write-Log "Recovery key ID written to NinjaOne field '$NinjaFieldName'." "SUCCESS"
+            } catch {
+                Write-Log "Failed to write to NinjaOne custom field: $_" "WARN"
+            }
+        }
+
+    } catch {
+        Write-Log "Error processing drive $drive`: $_" "ERROR"
+    }
+}
+
+Write-Log "BitLocker key rotation complete." "SUCCESS"
