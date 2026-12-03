@@ -1,0 +1,204 @@
+<#
+.SYNOPSIS
+Reboots the machine if uptime exceeds a threshold AND no user has been active recently.
+
+.DESCRIPTION
+- If uptime <= UptimeDays: does nothing.
+- Enumerates ALL user sessions (console, RDP, disconnected) via the WTS API, so it
+  works correctly when run as SYSTEM (e.g., from an RMM). No user session = safe to reboot.
+- If ANY session has had input within IdleHours: does nothing.
+  A disconnected session counts as idle since the moment it disconnected.
+- Otherwise schedules a reboot with a warning delay (WarnSeconds).
+- If idle time cannot be determined for a session, it fails safe and does NOT reboot.
+
+.PARAMETER UptimeDays   Minimum uptime in days before a reboot is considered. Default 14.
+.PARAMETER IdleHours    Minimum idle time in hours (for every session). Default 3.
+.PARAMETER WarnSeconds  Delay before reboot, with a message shown to logged-on users. Default 300.
+.PARAMETER DryRun       Log what would happen but do not reboot.
+
+.NOTES
+Run as SYSTEM / administrator. Cancel a pending reboot with: shutdown.exe /a
+Fast Startup: a normal "Shut down" does not reset uptime on Windows 10/11 when Fast Startup
+is enabled, so uptime can look higher than the user expects. The script logs when it's enabled.
+#>
+
+[CmdletBinding()]
+param(
+    [int]$UptimeDays   = 14,
+    [double]$IdleHours = 3,
+    [int]$WarnSeconds  = 300,
+    [switch]$DryRun
+)
+
+function Write-Log { param([string]$Message) Write-Output ("[{0:yyyy-MM-dd HH:mm:ss}] {1}" -f (Get-Date), $Message) }
+
+# --- uptime ---
+try {
+    $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+} catch {
+    Write-Log "ERROR: Failed to read LastBootUpTime: $($_.Exception.Message)"
+    exit 1
+}
+
+$uptime = (Get-Date) - $lastBoot
+Write-Log ("Uptime: {0:N1} days (threshold: {1} days)" -f $uptime.TotalDays, $UptimeDays)
+
+if ($uptime.TotalDays -le $UptimeDays) {
+    Write-Log "Uptime under threshold. No action."
+    exit 0
+}
+
+try {
+    $fs = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled -ErrorAction Stop).HiberbootEnabled
+    if ($fs -eq 1) { Write-Log "Note: Fast Startup is enabled; uptime may include time the user considered the PC shut down." }
+} catch { }
+
+# --- per-session idle time (works from SYSTEM) ---
+if (-not ('SessionIdleCheck' -as [type])) {
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public class UserSessionInfo {
+    public int SessionId;
+    public string User;
+    public int State;
+    public double IdleSeconds;
+}
+
+public static class SessionIdleCheck {
+    [StructLayout(LayoutKind.Sequential)]
+    struct WTS_SESSION_INFO { public int SessionId; public IntPtr pWinStationName; public int State; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WTSINFOEX_LEVEL1 {
+        public int SessionId;
+        public int SessionState;
+        public int SessionFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 33)] public string WinStationName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 21)] public string UserName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 18)] public string DomainName;
+        public long LogonTime;
+        public long ConnectTime;
+        public long DisconnectTime;
+        public long LastInputTime;
+        public long CurrentTime;
+        public uint IncomingBytes;
+        public uint OutgoingBytes;
+        public uint IncomingFrames;
+        public uint OutgoingFrames;
+        public uint IncomingCompressedBytes;
+        public uint OutgoingCompressedBytes;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WTSINFOEX { public int Level; public WTSINFOEX_LEVEL1 Data; }
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSEnumerateSessions(IntPtr hServer, int Reserved, int Version, out IntPtr ppSessionInfo, out int pCount);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSQuerySessionInformation(IntPtr hServer, int SessionId, int WTSInfoClass, out IntPtr ppBuffer, out int pBytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr pMemory);
+
+    const int WTSSessionInfoEx = 25;
+
+    public static List<UserSessionInfo> GetUserSessions() {
+        var result = new List<UserSessionInfo>();
+        IntPtr pSessions; int count;
+        if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out pSessions, out count))
+            throw new System.ComponentModel.Win32Exception();
+        try {
+            int size = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+            for (int i = 0; i < count; i++) {
+                var si = (WTS_SESSION_INFO)Marshal.PtrToStructure(
+                    new IntPtr(pSessions.ToInt64() + (long)i * size), typeof(WTS_SESSION_INFO));
+                IntPtr buf; int bytes;
+                if (!WTSQuerySessionInformation(IntPtr.Zero, si.SessionId, WTSSessionInfoEx, out buf, out bytes))
+                    continue;
+                try {
+                    var ex = (WTSINFOEX)Marshal.PtrToStructure(buf, typeof(WTSINFOEX));
+                    var d = ex.Data;
+                    if (string.IsNullOrEmpty(d.UserName)) continue;   // services / listener sessions
+
+                    long reference;
+                    if (d.SessionState == 4) reference = d.DisconnectTime;          // Disconnected
+                    else if (d.LastInputTime > 0) reference = d.LastInputTime;
+                    else reference = d.LogonTime;
+
+                    double idle = -1;
+                    if (reference > 0 && d.CurrentTime >= reference)
+                        idle = (d.CurrentTime - reference) / 10000000.0;
+                    else if (reference > 0)
+                        idle = 0;
+
+                    result.Add(new UserSessionInfo {
+                        SessionId = d.SessionId,
+                        User = d.DomainName + "\\" + d.UserName,
+                        State = d.SessionState,
+                        IdleSeconds = idle
+                    });
+                } finally { WTSFreeMemory(buf); }
+            }
+        } finally { WTSFreeMemory(pSessions); }
+        return result;
+    }
+}
+"@
+    } catch {
+        Write-Log "ERROR: Failed to load session API helper: $($_.Exception.Message)"
+        exit 1
+    }
+}
+
+try {
+    $sessions = @([SessionIdleCheck]::GetUserSessions())
+} catch {
+    Write-Log "ERROR: Failed to read session info: $($_.Exception.Message)"
+    exit 1
+}
+
+$idleLimitSec = $IdleHours * 3600
+$stateNames = @{ 0='Active'; 1='Connected'; 2='ConnectQuery'; 3='Shadow'; 4='Disconnected'; 5='Idle'; 6='Listen'; 7='Reset'; 8='Down'; 9='Init' }
+
+if ($sessions.Count -eq 0) {
+    Write-Log "No user sessions found."
+} else {
+    foreach ($s in $sessions) {
+        $stateName = $stateNames[[int]$s.State]
+        if ($s.IdleSeconds -lt 0) {
+            Write-Log "Session $($s.SessionId) ($($s.User), $stateName): idle time unknown."
+        } else {
+            Write-Log ("Session {0} ({1}, {2}): idle {3:N1} hours" -f $s.SessionId, $s.User, $stateName, ($s.IdleSeconds / 3600))
+        }
+    }
+
+    if ($sessions | Where-Object { $_.IdleSeconds -lt 0 }) {
+        Write-Log "Could not determine idle time for at least one session. Failing safe, no reboot."
+        exit 0
+    }
+    if ($sessions | Where-Object { $_.IdleSeconds -le $idleLimitSec }) {
+        Write-Log "A user session has been active within $IdleHours hours. No reboot."
+        exit 0
+    }
+}
+
+# --- reboot ---
+$msg = "This computer has been running for over $UptimeDays days and will restart in $([math]::Ceiling($WarnSeconds/60)) minute(s). Please save your work."
+
+if ($DryRun) {
+    Write-Log "DRY RUN: would run: shutdown.exe /r /f /t $WarnSeconds /c `"$msg`""
+    exit 0
+}
+
+Write-Log "Conditions met. Scheduling reboot in $WarnSeconds seconds."
+& shutdown.exe /r /f /t $WarnSeconds /c $msg
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "ERROR: shutdown.exe returned exit code $LASTEXITCODE"
+    exit 1
+}
+exit 0
