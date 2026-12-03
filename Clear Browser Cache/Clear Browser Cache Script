@@ -1,0 +1,300 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Clears Google Chrome and Microsoft Edge browser data (cache by default).
+
+.DESCRIPTION
+    Removes cache folders for Chrome and Edge across all profiles
+    (Default, Profile 1, Profile 2, ...). Cookies, browsing history and
+    session data are only removed if you explicitly ask for them.
+
+    If Chrome or Edge is running, the script asks before closing it
+    (interactive) or requires -Force (non-interactive, e.g. RMM/scheduled task).
+
+    When run as Administrator, all local user profiles are processed unless
+    -CurrentUserOnly is specified. Otherwise only the current user is cleared.
+
+.PARAMETER IncludeCookies
+    Also delete cookies. This signs the user out of websites.
+
+.PARAMETER IncludeHistory
+    Also delete browsing history.
+
+.PARAMETER IncludeSessions
+    Also delete saved session data (restore-tabs data).
+
+.PARAMETER CurrentUserOnly
+    Only process the current user, even when running as Administrator.
+    Also limits browser closing to processes in the current session.
+
+.PARAMETER Force
+    Close running Chrome/Edge without prompting. Required for non-interactive runs.
+
+.PARAMETER LogPath
+    Optional path for a transcript log file.
+
+.EXAMPLE
+    .\Clear-BrowserCache.ps1
+    Clears cache only for the current user (all admin sweeps all users).
+
+.EXAMPLE
+    .\Clear-BrowserCache.ps1 -IncludeCookies -IncludeHistory -Force
+    Clears cache, cookies and history, closing browsers without prompting.
+
+.EXAMPLE
+    .\Clear-BrowserCache.ps1 -WhatIf
+    Shows what would be deleted without deleting anything.
+
+.NOTES
+    Exit codes: 0 = success, 1 = some items could not be removed,
+                2 = browsers running and could not prompt (use -Force).
+#>
+
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [switch]$IncludeCookies,
+    [switch]$IncludeHistory,
+    [switch]$IncludeSessions,
+    [switch]$CurrentUserOnly,
+    [switch]$Force,
+    [string]$LogPath
+)
+
+$script:DryRun = [bool]$WhatIfPreference
+$script:Failed = 0
+
+# -- Helpers -------------------------------------------------------------------
+function Write-Status {
+    param([string]$Message, [string]$Color = 'Cyan')
+    Write-Host "  $Message" -ForegroundColor $Color
+}
+
+function Remove-FolderContents {
+    param([string]$Path, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+
+    $items = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+    if ($items.Count -eq 0) {
+        Write-Status "Already empty: $Label" 'DarkGray'
+        return
+    }
+    if ($script:DryRun) {
+        Write-Status "[WhatIf] Would clear $Label ($($items.Count) top-level item(s))" 'DarkYellow'
+        return
+    }
+
+    foreach ($item in $items) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $left = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue).Count
+    if ($left -eq 0) {
+        Write-Status "Cleared $Label ($($items.Count) top-level item(s))" 'Green'
+    } else {
+        $script:Failed++
+        Write-Status "Partially cleared $Label ($left item(s) could not be removed, likely locked)" 'Yellow'
+    }
+}
+
+function Remove-SingleFile {
+    param([string]$Path, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+
+    if ($script:DryRun) {
+        Write-Status "[WhatIf] Would delete $Label" 'DarkYellow'
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        Write-Status "Deleted $Label" 'Green'
+    } catch {
+        $script:Failed++
+        Write-Status "Could not delete $Label`: $($_.Exception.Message)" 'Yellow'
+    }
+}
+
+function Get-BrowserProcess {
+    param([string]$ProcessName)
+    $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+    if ($CurrentUserOnly) {
+        $sid = (Get-Process -Id $PID).SessionId
+        $procs = @($procs | Where-Object { $_.SessionId -eq $sid })
+    }
+    return $procs
+}
+
+function Stop-BrowserProcess {
+    param([string]$ProcessName, [string]$DisplayName)
+    $procs = Get-BrowserProcess -ProcessName $ProcessName
+    if ($procs.Count -eq 0) { return }
+
+    Write-Status "Closing $DisplayName..." 'Yellow'
+    $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Wait for the processes to actually exit so file locks are released
+    $procs | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+}
+
+function Test-IsAdmin {
+    $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# -- User profile roots --------------------------------------------------------
+function Get-UserProfilePaths {
+    $skip  = 'systemprofile|LocalService|NetworkService'
+    $paths = @()
+
+    if ($env:USERPROFILE -and $env:USERPROFILE -notmatch $skip) {
+        $paths += $env:USERPROFILE
+    }
+
+    if (-not $CurrentUserOnly -and (Test-IsAdmin)) {
+        $listKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+        $paths += Get-ChildItem $listKey -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.GetValue('ProfileImagePath') } |
+            Where-Object { $_ } |
+            ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) } |
+            Where-Object { $_ -notmatch $skip -and (Test-Path -LiteralPath $_) }
+    }
+
+    return @($paths | Sort-Object -Unique)
+}
+
+# -- Path definitions ----------------------------------------------------------
+function Get-BrowserEntries {
+    param([string]$Name, [string]$UserDataPath)
+
+    if (-not (Test-Path -LiteralPath $UserDataPath)) { return @() }
+
+    $profiles = @('Default') + @(
+        Get-ChildItem -LiteralPath $UserDataPath -Directory -Filter 'Profile *' -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name
+    )
+
+    $entries = @()
+
+    # Shared (non-profile) caches
+    foreach ($shared in 'ShaderCache', 'GrShaderCache') {
+        $entries += [PSCustomObject]@{ Type = 'Folder'; Label = "$Name $shared"; Path = Join-Path $UserDataPath $shared }
+    }
+
+    foreach ($p in $profiles) {
+        $root = Join-Path $UserDataPath $p
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+
+        $entries += [PSCustomObject]@{ Type = 'Folder'; Label = "$Name [$p] Cache";      Path = Join-Path $root 'Cache\Cache_Data' }
+        $entries += [PSCustomObject]@{ Type = 'Folder'; Label = "$Name [$p] Code Cache"; Path = Join-Path $root 'Code Cache' }
+        $entries += [PSCustomObject]@{ Type = 'Folder'; Label = "$Name [$p] GPU Cache";  Path = Join-Path $root 'GPUCache' }
+        $entries += [PSCustomObject]@{ Type = 'Folder'; Label = "$Name [$p] Media Cache"; Path = Join-Path $root 'Media Cache' }
+
+        if ($IncludeCookies) {
+            # Chrome/Edge 96+ store cookies under Network\; older versions used the profile root
+            foreach ($rel in 'Network\Cookies', 'Network\Cookies-journal', 'Cookies', 'Cookies-journal') {
+                $entries += [PSCustomObject]@{ Type = 'File'; Label = "$Name [$p] $rel"; Path = Join-Path $root $rel }
+            }
+        }
+        if ($IncludeHistory) {
+            foreach ($rel in 'History', 'History-journal') {
+                $entries += [PSCustomObject]@{ Type = 'File'; Label = "$Name [$p] $rel"; Path = Join-Path $root $rel }
+            }
+        }
+        if ($IncludeSessions) {
+            $entries += [PSCustomObject]@{ Type = 'Folder'; Label = "$Name [$p] Sessions"; Path = Join-Path $root 'Sessions' }
+        }
+    }
+
+    return $entries
+}
+
+# -- Main ----------------------------------------------------------------------
+if ($LogPath) {
+    try { Start-Transcript -Path $LogPath -Append | Out-Null } catch { Write-Warning "Could not start transcript: $_" }
+}
+
+Write-Host ''
+Write-Host '==============================================' -ForegroundColor Cyan
+Write-Host '   Chrome / Edge Browser Data Cleaner v2.0'      -ForegroundColor Cyan
+Write-Host '==============================================' -ForegroundColor Cyan
+Write-Host ''
+
+$targets = @(
+    @{ Process = 'chrome'; Display = 'Google Chrome' },
+    @{ Process = 'msedge'; Display = 'Microsoft Edge' }
+)
+
+$extra = @()
+if ($IncludeCookies)  { $extra += 'cookies' }
+if ($IncludeHistory)  { $extra += 'history' }
+if ($IncludeSessions) { $extra += 'sessions' }
+if ($extra.Count -gt 0) {
+    Write-Status ('Also removing: ' + ($extra -join ', ')) 'Yellow'
+} else {
+    Write-Status 'Cache only (cookies, history and sessions are kept).' 'Cyan'
+}
+Write-Host ''
+
+# Close browsers (with confirmation unless -Force)
+$running = @($targets | Where-Object { (Get-BrowserProcess -ProcessName $_.Process).Count -gt 0 })
+
+if ($running.Count -gt 0 -and -not $script:DryRun) {
+    $names = ($running | ForEach-Object { $_.Display }) -join ' and '
+
+    if (-not $Force) {
+        $interactive = [Environment]::UserInteractive -and
+                       -not ([Environment]::GetCommandLineArgs() -contains '-NonInteractive')
+        if (-not $interactive) {
+            Write-Error "$names is running. Re-run with -Force to close it automatically."
+            if ($LogPath) { try { Stop-Transcript | Out-Null } catch {} }
+            exit 2
+        }
+        $answer = Read-Host "  $names will be closed and unsaved tabs/forms may be lost. Continue? (y/N)"
+        if ($answer -notmatch '^(y|yes)$') {
+            Write-Status 'Cancelled. Nothing was changed.' 'Yellow'
+            if ($LogPath) { try { Stop-Transcript | Out-Null } catch {} }
+            exit 2
+        }
+    }
+
+    foreach ($t in $running) { Stop-BrowserProcess -ProcessName $t.Process -DisplayName $t.Display }
+} elseif ($running.Count -gt 0) {
+    Write-Status '[WhatIf] Would close running browsers.' 'DarkYellow'
+}
+
+$userProfiles = Get-UserProfilePaths
+Write-Host "  Found $($userProfiles.Count) user profile(s) to process.`n" -ForegroundColor Cyan
+
+foreach ($userProfile in $userProfiles) {
+    $userName = Split-Path $userProfile -Leaf
+    Write-Host "-- User: $userName ----------------------------" -ForegroundColor Magenta
+
+    $entries  = @()
+    $entries += Get-BrowserEntries -Name 'Chrome' -UserDataPath (Join-Path $userProfile 'AppData\Local\Google\Chrome\User Data')
+    $entries += Get-BrowserEntries -Name 'Edge'   -UserDataPath (Join-Path $userProfile 'AppData\Local\Microsoft\Edge\User Data')
+
+    if ($entries.Count -eq 0) {
+        Write-Status 'No Chrome or Edge installations found for this user.' 'DarkGray'
+    } else {
+        foreach ($entry in $entries) {
+            if ($entry.Type -eq 'File') {
+                Remove-SingleFile -Path $entry.Path -Label $entry.Label
+            } else {
+                Remove-FolderContents -Path $entry.Path -Label $entry.Label
+            }
+        }
+    }
+    Write-Host ''
+}
+
+if ($script:Failed -gt 0) {
+    Write-Host "!! Finished with $($script:Failed) item(s) that could not be fully removed." -ForegroundColor Yellow
+    $code = 1
+} else {
+    Write-Host 'OK Browser data clearing complete.' -ForegroundColor Green
+    $code = 0
+}
+Write-Host ''
+
+if ($LogPath) { try { Stop-Transcript | Out-Null } catch {} }
+exit $code
