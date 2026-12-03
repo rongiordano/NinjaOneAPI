@@ -1,0 +1,116 @@
+<#
+.SYNOPSIS
+    Hides the Windows Update page in the Windows Settings app by setting
+    SettingsPageVisibility under the Explorer policy key.
+
+.DESCRIPTION
+    Ensures HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer
+    contains a String value named SettingsPageVisibility set to 'hide:windowsupdate'.
+    The value is created if missing, its type is corrected if wrong, and its data
+    is corrected if wrong. Each step is verified, with up to 3 attempts.
+
+    This only hides the Settings page. It does NOT stop Windows Update from
+    detecting or installing updates.
+
+.NOTES
+    Requires: Administrator or SYSTEM (writes to HKLM). Run in 64-bit PowerShell.
+    Exit codes: 0 = success, 1 = failure.
+    Behavior note: this REPLACES any existing SettingsPageVisibility value.
+#>
+
+#Region Utility Function: Registry.ShouldBe
+## Ensures a registry value exists, has the right type, and has the right data.
+function Registry.ShouldBe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [String]$Path,
+        [Parameter(Mandatory)]
+        [String]$Name,
+        [Parameter(Mandatory)]
+        [Object]$Value,
+        [Parameter(Mandatory)]
+        [ValidateSet('String', 'ExpandString', 'Binary', 'DWord', 'MultiString', 'QWord')]
+        [Microsoft.Win32.RegistryValueKind]$Type
+    )
+    begin {
+        # Make sure the registry path exists.
+        if (!(Test-Path -Path $Path)) {
+            Write-Warning "Registry path '$Path' does not exist. Creating."
+            New-Item -Path $Path -Force | Out-Null
+        }
+
+        # Make sure it's actually a registry path.
+        if ((Get-Item -Path $Path).PSProvider.Name -ne 'Registry') {
+            throw "Path '$Path' is not a registry path."
+        }
+
+        # Compare values safely, including array types (Binary / MultiString).
+        function Test-ValueMatch {
+            param($Current, $Expected)
+            if ($Current -is [array] -or $Expected -is [array]) {
+                return (($Current -join ',') -eq ($Expected -join ','))
+            }
+            return ($Current -eq $Expected)
+        }
+
+        $LoopCount = 0
+    }
+    process {
+        do {
+            # Make sure the registry value exists.
+            if ($null -eq (Get-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue)) {
+                Write-Warning "Registry value '$Name' in path '$Path' does not exist. Setting to '$Value'."
+                New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+            }
+
+            # Make sure the registry value type is correct.
+            # New-ItemProperty -Force recreates the value, which is what changes the type.
+            if ((Get-Item -Path $Path).GetValueKind($Name) -ne $Type) {
+                Write-Warning "Registry value '$Name' in path '$Path' is not of type '$Type'. Recreating as '$Type' with value '$Value'."
+                New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+            }
+
+            # Make sure the registry value data is correct.
+            $Current = (Get-ItemProperty -Path $Path -Name $Name).$Name
+            if (!(Test-ValueMatch -Current $Current -Expected $Value)) {
+                Write-Warning "Registry value '$Name' in path '$Path' is not correct. Setting to '$Value'."
+                Set-ItemProperty -Path $Path -Name $Name -Value $Value
+            }
+
+            $LoopCount++
+            $Current = (Get-ItemProperty -Path $Path -Name $Name).$Name
+        } while (!(Test-ValueMatch -Current $Current -Expected $Value) -and $LoopCount -lt 3)
+
+        if (!(Test-ValueMatch -Current $Current -Expected $Value)) {
+            throw "Failed to set '$Name' in '$Path' to '$Value' after $LoopCount attempts."
+        }
+    }
+}
+#EndRegion
+
+#Region Main
+try {
+    # Must be elevated (Administrator or SYSTEM) to write to HKLM.
+    $Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'This script must be run as Administrator or SYSTEM.'
+    }
+
+    # A 32-bit host on 64-bit Windows would be redirected to WOW6432Node.
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        throw 'Running in 32-bit PowerShell on a 64-bit OS. Re-run in 64-bit PowerShell.'
+    }
+
+    # Disable (hide) the Windows Update page in Settings.
+    $KeyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
+    Registry.ShouldBe -Path $KeyPath -Name 'SettingsPageVisibility' -Value 'hide:windowsupdate' -Type 'String'
+
+    Write-Output "SettingsPageVisibility is set to 'hide:windowsupdate'."
+    exit 0
+}
+catch {
+    Write-Error $_.Exception.Message
+    exit 1
+}
+#EndRegion
