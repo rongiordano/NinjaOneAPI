@@ -106,7 +106,7 @@ Get-Help .\Get-NinjaOneTicketReport.ps1 -Full
 | `-Scope` | `monitoring management` | OAuth scopes to request. |
 | `-OutputPath` | `NinjaOne-TicketReport-<timestamp>.html` in the current folder | File or folder for the report. If you pass an existing folder, the file is created inside it. |
 | `-Statuses` | *(empty)* | Optional allow-list of statuses (case-insensitive, exact match). Empty means include every status except those in `-ExcludeStatuses`. |
-| `-ExcludeStatuses` | `CLOSED`, `RESOLVED` | Statuses to leave out. Add closed-type custom statuses here. |
+| `-ExcludeStatuses` | `*CLOSED*`, `RESOLVED` | Statuses to leave out (case-insensitive, `*` and `?` wildcards). The default hides any status containing the word CLOSED, such as `Closed` or `Closed - No Response`. Add closed-type custom statuses here. |
 | `-ExcludeBoards` | `My tickets` | Boards to ignore. Pass `@()` to include all boards. |
 | `-SystemBoards` | `Unassigned tickets`, `All tickets`, `Open tickets`, `My tickets` | Built-in catch-all boards. A ticket's Board column shows only its other boards when it has any. |
 | `-PageSize` | `200` | Tickets requested per API page (1-1000). Lower it if you hit JSON size limits on Windows PowerShell 5.1. |
@@ -133,7 +133,7 @@ Hide extra closed-type custom statuses:
 
 ```powershell
 .\Get-NinjaOneTicketReport.ps1 -Instance app.ninjarmm.com -ClientId "YOUR_CLIENT_ID" `
-    -ClientSecret (Read-Host -AsSecureString) -ExcludeStatuses CLOSED,RESOLVED,COMPLETED,CANCELLED
+    -ClientSecret (Read-Host -AsSecureString) -ExcludeStatuses '*CLOSED*',RESOLVED,COMPLETED,CANCELLED
 ```
 
 Only include specific statuses (allow-list mode):
@@ -189,7 +189,7 @@ Tickets included in report: 61
 - **A ticket on several boards counts on each of them** but appears once in the table and once in the totals.
 - **Only boards the API client can see are returned.** If a board is private or restricted, it may be missing from the list.
 - **"My tickets"** is tied to the logged-in technician. An API client has no technician identity, so it is always empty and is skipped by default.
-- **Statuses:** everything is included except `-ExcludeStatuses`. New, Open, Paused and any status starting with "Waiting" get their own counts; everything else is **Other**. A blank status shows as `UNKNOWN`.
+- **Statuses:** everything is included except `-ExcludeStatuses` (by default anything containing CLOSED, plus RESOLVED). New, Open, Paused and any status starting with "Waiting" get their own counts; everything else is **Other**. A blank status shows as `UNKNOWN`.
 - **Dates** are shown in the local time of the machine running the script.
 
 ## Scheduling it
