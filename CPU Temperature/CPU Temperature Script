@@ -1,0 +1,219 @@
+<#
+.SYNOPSIS
+    Retrieves CPU temperature and writes it to the NinjaOne custom field "cpuTemperature".
+
+.NOTES
+    - Run as SYSTEM/Administrator (NinjaOne scripts run as SYSTEM by default).
+    - Requires Ninja-Property-Set, which NinjaOne injects automatically when a
+      script is run through the RMM agent (Automation > Script).
+    - Primary method: loads LibreHardwareMonitorLib.dll directly and reads the CPU
+      package temperature sensor in-process for this one run - no background
+      service required. The DLL is downloaded once and cached at
+      C:\ProgramData\LibreHardwareMonitorLib for future runs. Running it this way
+      (rather than as an NSSM service) avoids a known limitation: LibreHardwareMonitor's
+      GUI app uses a tray NotifyIcon that doesn't reliably run headless in Session 0,
+      so wrapping the .exe as a service is unreliable. Calling the library directly
+      sidesteps that entirely since no UI is involved.
+    - Falls back, in order, to: an existing LibreHardwareMonitor/OpenHardwareMonitor
+      WMI namespace (if one happens to be running), the standard ACPI thermal zone,
+      then the ThermalZoneInformation performance counter. Virtual machines are
+      skipped immediately since they have no physical sensor to read.
+    - Since LibreHardwareMonitor 0.9.5, actually reading most sensors (including CPU
+      package temperature on many boards) requires the PawnIO kernel driver to be
+      installed - it replaced the old WinRing0 driver. Without it, the library loads
+      fine and detects the CPU, but Update() returns no readable sensors, which is
+      why this script installs PawnIO silently (idempotent) before reading.
+#>
+
+$ErrorActionPreference = 'Stop'
+$customFieldName = 'cpuTemperature'
+$tempCelsius = $null
+
+function Convert-KelvinTenthsToCelsius {
+    param([double]$Value)
+    return [math]::Round(($Value / 10) - 273.15, 1)
+}
+
+function Convert-KelvinToCelsius {
+    param([double]$Value)
+    return [math]::Round($Value - 273.15, 1)
+}
+
+# 0. VMs have no physical thermal sensor - bail out early with a clear message
+try {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($cs -and ($cs.Model -match 'Virtual|VMware|KVM|Hyper-V|Bochs' -or $cs.Manufacturer -match 'VMware|Xen|QEMU|innotek|Microsoft Corporation.*Virtual')) {
+        Write-Output "This appears to be a virtual machine - no physical CPU temperature sensor is available."
+        exit 1
+    }
+} catch { }
+
+# 1. Ensure the PawnIO driver is installed - required since LibreHardwareMonitor 0.9.5
+#    for reading most hardware sensors (replaced the old WinRing0 driver).
+try {
+    $pawnIoInstalled = [bool](Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue)
+    if (-not $pawnIoInstalled) {
+        Write-Output "PawnIO driver not found - installing silently..."
+        $pawnIoInstaller = Join-Path $env:TEMP 'PawnIO_setup.exe'
+        Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $pawnIoInstaller -UseBasicParsing
+        $proc = Start-Process -FilePath $pawnIoInstaller -ArgumentList '-install', '-silent' -Wait -NoNewWindow -PassThru
+        Remove-Item -Path $pawnIoInstaller -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        if (Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue) {
+            Write-Output "PawnIO installed successfully (installer exit code $($proc.ExitCode))."
+        } else {
+            Write-Output "PawnIO installer ran (exit code $($proc.ExitCode)) but the PawnIO service was not found afterward."
+        }
+    }
+} catch {
+    Write-Output "PawnIO install check/install failed: $($_.Exception.Message)"
+}
+
+# 2. Primary method: load LibreHardwareMonitorLib directly and read the sensor in-process
+try {
+    $libDir = 'C:\ProgramData\LibreHardwareMonitorLib'
+
+    $dllPath = (Get-ChildItem -Path $libDir -Recurse -Filter 'LibreHardwareMonitorLib.dll' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+
+    if (-not $dllPath) {
+        Write-Output "LibreHardwareMonitorLib not cached yet - downloading latest release..."
+        New-Item -ItemType Directory -Path $libDir -Force | Out-Null
+        $workDir = Join-Path $env:TEMP 'lhm-lib-dl'
+        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest' -UseBasicParsing
+
+        # Pin to the classic .NET Framework build - avoid any ".NET <version>" build
+        # (e.g. "LibreHardwareMonitor.NET.10.zip"), which targets a runtime Windows
+        # PowerShell 5.1 (.NET Framework) cannot load and causes a
+        # ReflectionTypeLoadException on Add-Type.
+        $asset = $release.assets | Where-Object { $_.name -match '^LibreHardwareMonitor\.zip$' } | Select-Object -First 1
+        if (-not $asset) { $asset = $release.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch '\.NET' } | Select-Object -First 1 }
+        if (-not $asset) { throw "Could not find a Framework-compatible LibreHardwareMonitor .zip asset in the latest GitHub release." }
+
+        $zipPath = Join-Path $workDir 'lhm.zip'
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+
+        # Extract the full release into the cache dir (preserving structure) so every
+        # sibling dependency DLL (System.Management, System.IO.Ports, HidSharp, the
+        # native driver files, etc.) sits alongside LibreHardwareMonitorLib.dll and can
+        # be resolved when it's loaded.
+        Expand-Archive -Path $zipPath -DestinationPath $libDir -Force
+        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+
+        $dllPath = (Get-ChildItem -Path $libDir -Recurse -Filter 'LibreHardwareMonitorLib.dll' | Select-Object -First 1).FullName
+        if (-not $dllPath) { throw "LibreHardwareMonitorLib.dll not found after extracting $($asset.name)." }
+        Write-Output "LibreHardwareMonitorLib cached at $dllPath."
+    }
+
+    $dllDir = Split-Path -Path $dllPath -Parent
+
+    # Sibling dependencies (System.Management.dll, System.IO.Ports.dll, HidSharp.dll,
+    # etc.) live next to the main DLL but Add-Type won't probe that folder on its own -
+    # resolve them explicitly.
+    $resolveHandler = [System.ResolveEventHandler] {
+        param($resolveSender, $resolveArgs)
+        $asmFile = Join-Path $dllDir (($resolveArgs.Name -split ',')[0] + '.dll')
+        if (Test-Path $asmFile) { return [System.Reflection.Assembly]::LoadFrom($asmFile) }
+        return $null
+    }
+    [System.AppDomain]::CurrentDomain.add_AssemblyResolve($resolveHandler)
+
+    Get-ChildItem -Path $dllDir -Filter '*.dll' | ForEach-Object { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+    Add-Type -Path $dllPath
+
+    $computer = New-Object -TypeName LibreHardwareMonitor.Hardware.Computer
+    $computer.IsCpuEnabled = $true
+    $computer.Open()
+
+    foreach ($hw in $computer.Hardware) {
+        if ($hw.HardwareType -eq [LibreHardwareMonitor.Hardware.HardwareType]::Cpu) {
+            $hw.Update()
+            $pkg = $hw.Sensors | Where-Object {
+                $_.SensorType -eq [LibreHardwareMonitor.Hardware.SensorType]::Temperature -and $_.Name -match 'Package|Tctl|Tdie'
+            } | Select-Object -First 1
+            if (-not $pkg) {
+                $pkg = $hw.Sensors | Where-Object { $_.SensorType -eq [LibreHardwareMonitor.Hardware.SensorType]::Temperature } | Select-Object -First 1
+            }
+            if ($pkg -and $null -ne $pkg.Value) {
+                $tempCelsius = [math]::Round([double]$pkg.Value, 1)
+            }
+        }
+    }
+    $computer.Close()
+
+    if ($tempCelsius) {
+        Write-Output "Read CPU temperature directly via LibreHardwareMonitorLib."
+    } else {
+        Write-Output "LibreHardwareMonitorLib loaded but reported no CPU temperature sensor for this hardware."
+    }
+} catch {
+    Write-Output "Direct LibreHardwareMonitorLib read failed: $($_.Exception.Message)"
+    $loaderEx = $_.Exception
+    if ($loaderEx -is [System.Management.Automation.MethodInvocationException]) { $loaderEx = $loaderEx.InnerException }
+    if ($loaderEx.LoaderExceptions) {
+        foreach ($le in $loaderEx.LoaderExceptions) { Write-Output "  LoaderException: $($le.Message)" }
+    }
+}
+
+# 3. Fall back to an already-running LibreHardwareMonitor/OpenHardwareMonitor WMI namespace
+if (-not $tempCelsius) {
+    foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
+        if ($tempCelsius) { break }
+        try {
+            $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue |
+                Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'CPU Package|Core' }
+            if ($sensors) {
+                $tempCelsius = [math]::Round(($sensors | Measure-Object -Property Value -Average).Average, 1)
+                Write-Output "Read CPU temperature from $ns WMI namespace."
+            }
+        } catch { }
+    }
+}
+
+# 4. Fall back to the standard ACPI thermal zone (least reliable for true CPU temp)
+if (-not $tempCelsius) {
+    try {
+        $zones = Get-CimInstance -Namespace 'root/WMI' -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop
+        if ($zones) {
+            $avgTenthsKelvin = ($zones | Measure-Object -Property CurrentTemperature -Average).Average
+            $tempCelsius = Convert-KelvinTenthsToCelsius -Value $avgTenthsKelvin
+        }
+    } catch {
+        Write-Output "ACPI thermal zone (root/WMI) read failed: $($_.Exception.Message)"
+    }
+}
+
+# 5. Fall back to the ThermalZoneInformation performance counter
+if (-not $tempCelsius) {
+    try {
+        $perf = Get-CimInstance -Namespace 'root/cimv2' -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction Stop
+        if ($perf) {
+            $avgKelvin = ($perf | Measure-Object -Property Temperature -Average).Average
+            if ($avgKelvin -gt 0) {
+                $tempCelsius = Convert-KelvinToCelsius -Value $avgKelvin
+            }
+        }
+    } catch {
+        Write-Output "Thermal zone performance counter read failed: $($_.Exception.Message)"
+    }
+}
+
+if ($null -eq $tempCelsius) {
+    Write-Output "Could not determine CPU temperature on this device through any available method."
+    exit 1
+}
+
+$tempFormatted = "$tempCelsius" + [char]0x00B0 + "C"
+Write-Output "CPU temperature: $tempFormatted"
+
+try {
+    Ninja-Property-Set $customFieldName $tempFormatted
+    Write-Output "Custom field '$customFieldName' updated successfully."
+} catch {
+    Write-Output "Failed to write to Ninja custom field '$customFieldName': $($_.Exception.Message)"
+    exit 1
+}
+
+exit 0
