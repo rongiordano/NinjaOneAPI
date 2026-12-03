@@ -1,0 +1,349 @@
+<#
+.SYNOPSIS
+    WPF application that analyzes an installer, identifies its packaging technology and suggests silent switches.
+
+.DESCRIPTION
+    Lets the user pick an .exe or .msi, scans the file (version info, the first and last 10 MB of
+    binary content in both ASCII and UTF-16) for known installer markers, and lists each match with
+    a confidence level, the evidence found, and the typical silent install switches.
+
+.NOTES
+    Original author: Gavin Stone + OpenAI's ChatGPT (7 October 2024)
+    Revised: fixed array comparison bugs, false-positive MSI detection, XAML layout overlap,
+             UTF-16 string matching, stream disposal, stale variable carry-over, and STA handling.
+#>
+
+# WPF requires an STA thread. Relaunch if needed (e.g. pwsh 7 or ISE-less hosts).
+if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
+    if ($PSCommandPath) {
+        $hostExe = (Get-Process -Id $PID).Path
+        & $hostExe -STA -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
+        return
+    }
+    Write-Warning "This script must run in an STA thread. Start PowerShell with -STA."
+    return
+}
+
+Add-Type -AssemblyName PresentationFramework
+
+# ---------------------------------------------------------------------------
+# Installer definitions
+#   Markers         : strings searched for in the binary (ASCII + UTF-16, case-insensitive)
+#   VersionKeywords : strings searched for in the file's version-info fields
+# ---------------------------------------------------------------------------
+$Definitions = @(
+    @{ Name = 'Inno Setup'
+       Markers = @('Inno Setup Setup Data', 'Inno Setup Messages')
+       VersionKeywords = @('Inno Setup')
+       Switches = @('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-', '/SILENT shows a progress window only') }
+
+    @{ Name = 'NSIS (Nullsoft)'
+       Markers = @('Nullsoft Install System', 'NullsoftInst')
+       VersionKeywords = @('Nullsoft')
+       Switches = @('/S  (case-sensitive; if you set a path, /D=C:\Path must be the last argument)') }
+
+    @{ Name = 'InstallShield'
+       Markers = @('InstallShield')
+       VersionKeywords = @('InstallShield')
+       Switches = @('/s /v"/qn /norestart"  (setup wrapping an MSI)', '/s /f1"C:\path\setup.iss"  (InstallScript, response file)') }
+
+    @{ Name = 'WiX Burn bootstrapper'
+       Markers = @('.wixburn', 'WixStdBA', 'BootstrapperCore')
+       VersionKeywords = @('WiX Toolset', 'WiX Burn')
+       Switches = @('/quiet /norestart', '/passive /norestart  (progress only, no prompts)') }
+
+    @{ Name = 'Advanced Installer'
+       Markers = @('Advanced Installer')
+       VersionKeywords = @('Advanced Installer')
+       Switches = @('/exenoui /qn /norestart') }
+
+    @{ Name = 'Wise Installer'
+       Markers = @('WiseMain', 'Wise Installation System')
+       VersionKeywords = @('Wise Solutions', 'Wise Installation')
+       Switches = @('/s') }
+
+    @{ Name = '7-Zip SFX'
+       Markers = @(';!@Install@!UTF-8!', '7-Zip SFX', '7zSFX')
+       VersionKeywords = @('7-Zip SFX')
+       Switches = @('Depends on the embedded config; commonly -y or -gm2, otherwise unattended mode is not guaranteed') }
+
+    @{ Name = 'IExpress / Wextract (SFX CAB)'
+       Markers = @('WEXTRACT', 'IXPROOT')
+       VersionKeywords = @('Wextract')
+       Switches = @('/Q /R:N  (quiet, no restart); /C:"cmd" can override the install command') }
+)
+
+$OleSignature = -join ([char[]](0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1))
+$MsiSwitch = 'msiexec /i "<file>.msi" /qn /norestart'
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+# Reads up to $MaxBytes from the start and (if the file is larger) up to $MaxBytes from the end.
+function Read-FileChunks {
+    param([string]$Path, [int]$MaxBytes = 10MB)
+
+    $chunks = [System.Collections.Generic.List[byte[]]]::new()
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                     [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $length = $fs.Length
+
+        $headSize = [int][Math]::Min([long]$MaxBytes, $length)
+        $head = New-Object byte[] $headSize
+        $read = 0
+        while ($read -lt $headSize) {
+            $n = $fs.Read($head, $read, $headSize - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        if ($read -lt $headSize) { [Array]::Resize([ref]$head, $read) }
+        $chunks.Add($head)
+
+        if ($length -gt $headSize) {
+            $tailSize = [int][Math]::Min([long]$MaxBytes, $length - $headSize)
+            $tail = New-Object byte[] $tailSize
+            [void]$fs.Seek(-$tailSize, [System.IO.SeekOrigin]::End)
+            $read = 0
+            while ($read -lt $tailSize) {
+                $n = $fs.Read($tail, $read, $tailSize - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            if ($read -lt $tailSize) { [Array]::Resize([ref]$tail, $read) }
+            $chunks.Add($tail)
+        }
+    }
+    finally {
+        if ($fs) { $fs.Dispose() }
+    }
+    # Unary comma stops PowerShell from unrolling the list
+    return , $chunks
+}
+
+function Test-Contains {
+    param([string[]]$Haystacks, [string]$Needle, [StringComparison]$Comparison = [StringComparison]::OrdinalIgnoreCase)
+    foreach ($h in $Haystacks) {
+        if ($h.IndexOf($Needle, $Comparison) -ge 0) { return $true }
+    }
+    return $false
+}
+
+function Get-InstallerAnalysis {
+    param([string]$Path)
+
+    $findings = [System.Collections.Generic.List[object]]::new()
+    $notes    = [System.Collections.Generic.List[string]]::new()
+    $ext      = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+
+    # --- MSI by extension ---------------------------------------------------
+    if ($ext -eq '.msi') {
+        $findings.Add([pscustomobject]@{
+            Name       = 'Windows Installer (MSI) package'
+            Confidence = 'High'
+            Evidence   = @('File extension is .msi')
+            Switches   = @($MsiSwitch)
+        })
+        return [pscustomobject]@{ Findings = $findings; Notes = $notes }
+    }
+
+    # --- Version info -------------------------------------------------------
+    $versionInfo = $null
+    try { $versionInfo = (Get-Item -LiteralPath $Path -ErrorAction Stop).VersionInfo } catch { }
+
+    $viText = ''
+    if ($versionInfo) {
+        $viText = @(
+            $versionInfo.ProductName, $versionInfo.CompanyName, $versionInfo.FileDescription,
+            $versionInfo.Comments, $versionInfo.InternalName, $versionInfo.OriginalFilename,
+            $versionInfo.LegalCopyright
+        ) -join "`n"
+    }
+
+    # --- Binary content -----------------------------------------------------
+    $chunks = Read-FileChunks -Path $Path -MaxBytes 10MB
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)   # byte -> char 1:1, safe for raw binary
+    $haystacksText = [System.Collections.Generic.List[string]]::new()
+    $haystacksRaw  = [System.Collections.Generic.List[string]]::new()
+    foreach ($c in $chunks) {
+        $raw = $latin1.GetString($c)
+        $haystacksRaw.Add($raw)
+        $haystacksText.Add($raw)                                   # ASCII strings
+        $haystacksText.Add([System.Text.Encoding]::Unicode.GetString($c))   # UTF-16LE strings
+    }
+
+    $head = $chunks[0]
+    $isPE = ($head.Length -ge 2 -and $head[0] -eq 0x4D -and $head[1] -eq 0x5A)   # 'MZ'
+    if (-not $isPE) {
+        $notes.Add("File does not start with an 'MZ' header, so it may not be a Windows executable.")
+    }
+
+    # --- MSI / OLE compound file at offset 0 --------------------------------
+    $sig = [byte[]](0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1)
+    $startsWithOle = $head.Length -ge 8
+    if ($startsWithOle) {
+        for ($i = 0; $i -lt 8; $i++) {
+            if ($head[$i] -ne $sig[$i]) { $startsWithOle = $false; break }
+        }
+    }
+    if ($startsWithOle) {
+        $findings.Add([pscustomobject]@{
+            Name       = 'Windows Installer (MSI) package'
+            Confidence = 'High'
+            Evidence   = @('File starts with the OLE compound file signature (MSI/MSP/MST share it)')
+            Switches   = @($MsiSwitch)
+        })
+    }
+
+    # --- Marker-based detection ---------------------------------------------
+    foreach ($def in $Definitions) {
+        $evidence  = [System.Collections.Generic.List[string]]::new()
+        $binaryHit = $false
+
+        foreach ($m in $def.Markers) {
+            if (Test-Contains -Haystacks $haystacksText -Needle $m) {
+                $evidence.Add("Binary marker found: '$m'")
+                $binaryHit = $true
+            }
+        }
+        foreach ($k in $def.VersionKeywords) {
+            if ($viText -and $viText.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $evidence.Add("Version info mentions '$k'")
+            }
+        }
+
+        if ($evidence.Count -gt 0) {
+            $findings.Add([pscustomobject]@{
+                Name       = $def.Name
+                Confidence = $(if ($binaryHit) { 'High' } else { 'Medium' })
+                Evidence   = $evidence.ToArray()
+                Switches   = $def.Switches
+            })
+        }
+    }
+
+    # --- Embedded MSI (OLE signature somewhere inside an EXE) ----------------
+    if (-not $startsWithOle) {
+        if (Test-Contains -Haystacks $haystacksRaw -Needle $OleSignature -Comparison ([StringComparison]::Ordinal)) {
+            $findings.Add([pscustomobject]@{
+                Name       = 'Embedded Windows Installer (MSI) data'
+                Confidence = 'Medium'
+                Evidence   = @('OLE compound file signature found inside the executable (often a setup.exe wrapping an MSI)')
+                Switches   = @('Try the wrapper first (see other matches), or extract the MSI and use: ' + $MsiSwitch)
+            })
+        }
+    }
+
+    return [pscustomobject]@{ Findings = $findings; Notes = $notes }
+}
+
+function Format-AnalysisResult {
+    param([string]$Path, $Analysis)
+
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.AppendLine("Analyzed file:")
+    [void]$sb.AppendLine($Path)
+    [void]$sb.AppendLine()
+
+    if ($Analysis.Findings.Count -eq 0) {
+        [void]$sb.AppendLine("No known installer signatures detected.")
+        [void]$sb.AppendLine("The file may be a custom installer, a portable app, or packed/encrypted. Try running it with /? or /help.")
+    }
+    else {
+        $order = @{ 'High' = 0; 'Medium' = 1; 'Low' = 2 }
+        $sorted = $Analysis.Findings | Sort-Object { $order[$_.Confidence] }
+        foreach ($f in $sorted) {
+            [void]$sb.AppendLine("$($f.Name)  [$($f.Confidence) confidence]")
+            foreach ($e in $f.Evidence) { [void]$sb.AppendLine("  - $e") }
+            foreach ($s in $f.Switches) { [void]$sb.AppendLine("  Silent: $s") }
+            [void]$sb.AppendLine()
+        }
+        if ($Analysis.Findings.Count -gt 1) {
+            [void]$sb.AppendLine("Multiple matches are common (e.g. a bootstrapper that contains an MSI). Prefer the High confidence outer wrapper.")
+        }
+    }
+
+    foreach ($n in $Analysis.Notes) { [void]$sb.AppendLine("Note: $n") }
+    return $sb.ToString()
+}
+
+# ---------------------------------------------------------------------------
+# XAML UI
+# ---------------------------------------------------------------------------
+$XAML = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Installer Analyzer" Height="480" Width="650" MinHeight="360" MinWidth="500"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <TextBlock Text="Select an installer file (.exe or .msi):" Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,0,0,5"/>
+        <TextBox Name="txtFilePath" Grid.Row="1" Grid.Column="0" IsReadOnly="True" VerticalContentAlignment="Center" Margin="0,0,5,0"/>
+        <Button Name="btnBrowse" Content="Browse..." Grid.Row="1" Grid.Column="1" Width="75"/>
+
+        <TextBlock Text="Analysis Result:" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,10,0,5"/>
+        <TextBox Name="txtResult" Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2"
+                 AcceptsReturn="True" TextWrapping="Wrap" IsReadOnly="True"
+                 FontFamily="Consolas" VerticalScrollBarVisibility="Auto"/>
+
+        <Button Name="btnAnalyze" Content="Analyze" Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="2" Height="30" Margin="0,10,0,0"/>
+    </Grid>
+</Window>
+"@
+
+[xml]$XAMLReader = $XAML
+$reader = New-Object System.Xml.XmlNodeReader $XAMLReader
+$Window = [Windows.Markup.XamlReader]::Load($reader)
+
+$txtFilePath = $Window.FindName("txtFilePath")
+$btnBrowse   = $Window.FindName("btnBrowse")
+$txtResult   = $Window.FindName("txtResult")
+$btnAnalyze  = $Window.FindName("btnAnalyze")
+
+# Browse
+$btnBrowse.Add_Click({
+    $dialog = New-Object Microsoft.Win32.OpenFileDialog
+    $dialog.Filter = "Installer Files (*.exe;*.msi)|*.exe;*.msi|All Files (*.*)|*.*"
+    $dialog.Title  = "Select an Installer File"
+    if ($dialog.ShowDialog() -eq $true) {
+        $txtFilePath.Text = $dialog.FileName
+        $txtResult.Text   = ""
+    }
+})
+
+# Analyze
+$btnAnalyze.Add_Click({
+    $filePath = $txtFilePath.Text
+    if ([string]::IsNullOrWhiteSpace($filePath) -or -not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+        [System.Windows.MessageBox]::Show("Please select a valid installer file.", "File Not Found",
+            [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
+        return
+    }
+
+    $Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $analysis = Get-InstallerAnalysis -Path $filePath
+        $txtResult.Text = Format-AnalysisResult -Path $filePath -Analysis $analysis
+    }
+    catch {
+        [System.Windows.MessageBox]::Show("Error analyzing file:`n$($_.Exception.Message)", "Error",
+            [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
+    }
+    finally {
+        $Window.Cursor = [System.Windows.Input.Cursors]::Arrow
+    }
+})
+
+$Window.ShowDialog() | Out-Null
