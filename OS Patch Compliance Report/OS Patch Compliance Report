@@ -1,0 +1,500 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Generates a Windows OS Patch Compliance Report via NinjaOne API.
+.DESCRIPTION
+    Authenticates to NinjaOne API (OAuth2 client credentials), pulls patch
+    installation history across ALL managed Windows devices, enriches with
+    device/OS/domain info, and outputs a formatted HTML report matching the
+    standard patch compliance report format.
+
+    Columns: Patch ID, Bulletin ID, Patch Description, Patch Status,
+    Computer Name, Domain, Operating System, Service Pack, Deployed Date,
+    Remarks, Patch Uninstallation
+
+    Designed to run from any workstation with internet access - does NOT
+    need to run on managed endpoints.
+.PARAMETER Instance
+    NinjaOne instance hostname (e.g. app.ninjarmm.com, eu.ninjarmm.com, ca.ninjarmm.com).
+    A leading https:// and trailing slash are tolerated and stripped.
+.PARAMETER ClientId
+    OAuth2 Client ID from NinjaOne API credentials.
+.PARAMETER ClientSecret
+    OAuth2 Client Secret from NinjaOne API credentials.
+.PARAMETER DaysBack
+    How many days of patch history to include. Defaults to 90.
+.PARAMETER OutputPath
+    Path for the HTML file. Defaults to .\PatchComplianceReport_<date>.html
+.PARAMETER DeviceFilter
+    Optional NinjaOne device filter expression (e.g. "org = 1" or "class in (WINDOWS_WORKSTATION, WINDOWS_SERVER)").
+.PARAMETER PageSize
+    API page size for cursor pagination. Defaults to 500.
+.EXAMPLE
+    .\patch-report-api.ps1 -Instance "app.ninjarmm.com" -ClientId "abc123" -ClientSecret "xyz789"
+.EXAMPLE
+    .\patch-report-api.ps1 -Instance "ca.ninjarmm.com" -ClientId "abc123" -ClientSecret "xyz789" -DaysBack 30 -DeviceFilter "org = 5"
+.NOTES
+    No agent required - runs centrally via API.
+    API scopes needed: monitoring, management
+#>
+
+param(
+    [Parameter(Mandatory)][string]$Instance,
+    [Parameter(Mandatory)][string]$ClientId,
+    [Parameter(Mandatory)][string]$ClientSecret,
+    [int]$DaysBack = 90,
+    [string]$OutputPath,
+    [string]$DeviceFilter,
+    [int]$PageSize = 500
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+# Older Windows PowerShell 5.1 hosts may default to TLS 1.0/1.1
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
+
+# Normalize instance (accept https://host/ as well as host)
+$Instance = ($Instance -replace '^\s*https?://', '' -replace '/.*$', '').Trim()
+if (-not $Instance) { throw "Instance must be a NinjaOne hostname such as app.ninjarmm.com" }
+
+# ============================================================
+# AUTH
+# ============================================================
+function Get-NinjaToken {
+    param(
+        [Parameter(Mandatory)][string]$Instance,
+        [Parameter(Mandatory)][string]$ClientId,
+        [Parameter(Mandatory)][string]$ClientSecret
+    )
+
+    # Hashtable body lets PowerShell URL-encode values (secrets with + & = are safe)
+    $body = @{
+        grant_type    = 'client_credentials'
+        client_id     = $ClientId
+        client_secret = $ClientSecret
+        scope         = 'monitoring management'
+    }
+
+    try {
+        $response = Invoke-RestMethod -Uri "https://$Instance/ws/oauth/token" -Method POST `
+            -Body $body -ContentType 'application/x-www-form-urlencoded'
+        return $response.access_token
+    } catch {
+        throw "Failed to authenticate to NinjaOne API at ${Instance}: $($_.Exception.Message)"
+    }
+}
+
+# ============================================================
+# API HELPERS
+# ============================================================
+function Invoke-NinjaGet {
+    # GET with retry on 429/5xx and one token refresh on 401.
+    # Returns the response wrapped so arrays are not unrolled.
+    param([Parameter(Mandatory)][string]$Uri)
+
+    $maxAttempts = 6
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            $headers = @{ 'Authorization' = "Bearer $($script:Token)"; 'Accept' = 'application/json' }
+            $r = Invoke-RestMethod -Uri $Uri -Headers $headers -Method GET
+            return , $r
+        } catch {
+            $code = $null
+            if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {
+                try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+            }
+            if ($code -eq 401 -and $attempt -lt $maxAttempts) {
+                Write-Host "  Token expired - re-authenticating..."
+                $script:Token = Get-NinjaToken -Instance $script:Instance -ClientId $script:ClientId -ClientSecret $script:ClientSecretPlain
+                continue
+            }
+            if (($code -eq 429 -or ($code -ge 500 -and $code -le 599)) -and $attempt -lt $maxAttempts) {
+                $wait = [Math]::Min(60, [Math]::Pow(2, $attempt))
+                Write-Host "  HTTP $code - retrying in $wait s (attempt $attempt of $maxAttempts)..."
+                Start-Sleep -Seconds $wait
+                continue
+            }
+            throw
+        }
+    }
+}
+
+function Invoke-NinjaPagedQuery {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [hashtable]$QueryParams = @{},
+        [int]$PageSize = 500
+    )
+
+    $allResults = [System.Collections.Generic.List[object]]::new()
+    $cursor = $null
+    $seenCursors = [System.Collections.Generic.HashSet[string]]::new()
+    $page = 0
+
+    $baseParams = @{}
+    foreach ($key in $QueryParams.Keys) { $baseParams[$key] = $QueryParams[$key] }
+    $baseParams['pageSize'] = $PageSize
+
+    do {
+        if ($cursor) { $baseParams['cursor'] = $cursor }
+
+        $queryString = ($baseParams.GetEnumerator() | ForEach-Object {
+            "$($_.Key)=$([System.Uri]::EscapeDataString([string]$_.Value))"
+        }) -join '&'
+
+        $uri = "https://$($script:Instance)/api/v2/$Path"
+        if ($queryString) { $uri = "$uri`?$queryString" }
+
+        try {
+            $response = Invoke-NinjaGet -Uri $uri
+        } catch {
+            throw "API call failed on page $page for ${Path}: $($_.Exception.Message)"
+        }
+
+        $page++
+        $cursor = $null
+
+        if ($null -eq $response) { break }
+
+        # Bare array response = single, final page (NinjaOne only paginates object responses)
+        if ($response -is [System.Array]) {
+            foreach ($r in $response) { $allResults.Add($r) }
+            break
+        }
+
+        $pageCount = 0
+        if ($response.PSObject.Properties.Match('results').Count -gt 0 -and $null -ne $response.results) {
+            foreach ($r in @($response.results)) { $allResults.Add($r); $pageCount++ }
+        }
+
+        # Cursor: legacy format (cursor.name) first, then pageInfo.nextCursor as a fallback
+        if ($response.PSObject.Properties.Match('cursor').Count -gt 0 -and $response.cursor -and
+            $response.cursor.PSObject.Properties.Match('name').Count -gt 0) {
+            $cursor = $response.cursor.name
+        } elseif ($response.PSObject.Properties.Match('pageInfo').Count -gt 0 -and $response.pageInfo -and
+            $response.pageInfo.PSObject.Properties.Match('nextCursor').Count -gt 0) {
+            $cursor = $response.pageInfo.nextCursor
+        }
+
+        # Stop on empty/short page or a cursor we have already used (prevents infinite loops)
+        if ($pageCount -eq 0 -or $pageCount -lt $PageSize) { $cursor = $null }
+        if ($cursor) {
+            if (-not $seenCursors.Add([string]$cursor)) { $cursor = $null }
+        }
+
+        if ($page % 10 -eq 0) {
+            Write-Host "  ... fetched $page pages ($($allResults.Count) records) from $Path"
+        }
+
+    } while ($cursor)
+
+    Write-Host "  Fetched $($allResults.Count) records from $Path ($page pages)"
+    return , $allResults
+}
+
+function Get-Prop {
+    # Safe property read under strict mode
+    param($Object, [string]$Name, $Default = '')
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name] -and $null -ne $Object.$Name) { return $Object.$Name }
+    return $Default
+}
+
+function Format-Html {
+    param($Text)
+    return [System.Net.WebUtility]::HtmlEncode([string]$Text)
+}
+
+# ============================================================
+# MAIN
+# ============================================================
+$script:Instance = $Instance
+$script:ClientId = $ClientId
+$script:ClientSecretPlain = $ClientSecret
+
+$reportDate = Get-Date -Format "MMMM d, yyyy"
+$cutoffDate = (Get-Date).AddDays(-$DaysBack)
+# NinjaOne date filters expect yyyyMMdd
+$installedAfter = $cutoffDate.ToString('yyyyMMdd')
+$installedBefore = (Get-Date).AddDays(1).ToString('yyyyMMdd')
+
+if (-not $OutputPath) {
+    $dateStamp = Get-Date -Format "yyyy-MM-dd"
+    $OutputPath = Join-Path (Get-Location) "PatchComplianceReport_$dateStamp.html"
+}
+
+Write-Host "============================================="
+Write-Host "NinjaOne Patch Compliance Report Generator"
+Write-Host "============================================="
+Write-Host "Instance:   $Instance"
+Write-Host "Date Range: $($cutoffDate.ToString('yyyy-MM-dd')) to $(Get-Date -Format 'yyyy-MM-dd')"
+Write-Host "Output:     $OutputPath"
+Write-Host ""
+
+# --- Authenticate ---
+Write-Host "[1/5] Authenticating..."
+$script:Token = Get-NinjaToken -Instance $Instance -ClientId $ClientId -ClientSecret $ClientSecret
+Write-Host "  Authenticated successfully."
+
+# --- Build common query params ---
+$commonParams = @{}
+if ($DeviceFilter) { $commonParams['df'] = $DeviceFilter }
+
+# --- Fetch Patch Install History ---
+Write-Host "[2/5] Fetching OS patch installation history..."
+$patchParams = @{}
+if ($DeviceFilter) { $patchParams['df'] = $DeviceFilter }
+$patchParams['installedAfter'] = $installedAfter
+$patchParams['installedBefore'] = $installedBefore
+
+$patchData = Invoke-NinjaPagedQuery -Path 'queries/os-patch-installs' -QueryParams $patchParams -PageSize $PageSize
+
+# --- Fetch Operating Systems ---
+Write-Host "[3/5] Fetching operating system details..."
+$osData = Invoke-NinjaPagedQuery -Path 'queries/operating-systems' -QueryParams $commonParams -PageSize $PageSize
+
+# --- Fetch Computer Systems (for hostname + domain) ---
+Write-Host "[4/5] Fetching computer system details..."
+$csData = Invoke-NinjaPagedQuery -Path 'queries/computer-systems' -QueryParams $commonParams -PageSize $PageSize
+
+# --- Build lookup indexes ---
+Write-Host "[5/5] Building report..."
+
+$osIndex = @{}
+foreach ($os in $osData) {
+    $id = Get-Prop $os 'deviceId' $null
+    if ($null -ne $id) { $osIndex[[int]$id] = $os }
+}
+
+$csIndex = @{}
+foreach ($cs in $csData) {
+    $id = Get-Prop $cs 'deviceId' $null
+    if ($null -ne $id) { $csIndex[[int]$id] = $cs }
+}
+
+# --- Process patches ---
+$months = @("JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC")
+$patchList = [System.Collections.Generic.List[PSCustomObject]]::new()
+$rowNum = 0
+$epoch = [DateTimeOffset]::FromUnixTimeSeconds(0)
+
+foreach ($patch in $patchData) {
+    $rawDeviceId = Get-Prop $patch 'deviceId' $null
+    $deviceId = if ($null -ne $rawDeviceId) { [int]$rawDeviceId } else { -1 }
+    $patchName = [string](Get-Prop $patch 'name' '')
+    $kbNum = [string](Get-Prop $patch 'kbNumber' '')
+    $status = [string](Get-Prop $patch 'status' 'UNKNOWN')
+
+    # Skip Defender definitions
+    if ($patchName -match 'Security Intelligence Update for Microsoft Defender') { continue }
+    if ($patchName -match 'Update for Microsoft Defender Antivirus') { continue }
+
+    $rowNum++
+
+    # --- Installed date ---
+    $installedAt = [double](Get-Prop $patch 'installedAt' 0)
+    $deployedDate = '--'
+    $deployedSort = [datetime]'1900-01-01'
+    if ($installedAt -gt 0) {
+        try {
+            if ($installedAt -gt 9999999999) {
+                $dto = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$installedAt)
+            } else {
+                $dto = [DateTimeOffset]::FromUnixTimeSeconds([long]$installedAt)
+            }
+            $deployedSort = $dto.LocalDateTime
+            $deployedDate = $deployedSort.ToString("MMM dd, yyyy hh:mm tt")
+        } catch {
+            $deployedDate = '--'
+        }
+    }
+
+    # --- Patch ID (use KB number or row counter) ---
+    $patchId = if ($kbNum) { $kbNum } else { $rowNum.ToString() }
+
+    # --- Bulletin ID ---
+    $bulletinId = '--'
+    $dateMatch = [regex]::Match($patchName, '(\d{4})-(\d{2})')
+    $mo = if ($dateMatch.Success) { [int]$dateMatch.Groups[2].Value } else { 0 }
+    if ($dateMatch.Success -and $mo -ge 1 -and $mo -le 12) {
+        $yr = $dateMatch.Groups[1].Value.Substring(2)
+        $bulletinId = "MS$yr-$($months[$mo - 1])"
+    } elseif ($patchName -match 'Malicious Software Removal Tool') {
+        $verMatch = [regex]::Match($patchName, 'v(\d+)\.(\d+)')
+        if ($verMatch.Success) {
+            $bulletinId = "MSRT-$($verMatch.Groups[1].Value)$($verMatch.Groups[2].Value)"
+        } else {
+            $bulletinId = 'MSRT'
+        }
+    } elseif ($patchName -match 'Microsoft Edge') {
+        $bulletinId = "MS-EDGE"
+    } elseif ($patchName -match 'WebView2') {
+        $bulletinId = "MSWU-WV2"
+    }
+
+    # --- Device enrichment ---
+    $computerName = "--"
+    $domain = "--"
+    if ($csIndex.ContainsKey($deviceId)) {
+        $cs = $csIndex[$deviceId]
+        $n = Get-Prop $cs 'name' ''
+        $d = Get-Prop $cs 'domain' ''
+        if ($n) { $computerName = $n }
+        if ($d) { $domain = $d }
+    }
+
+    $osDisplay = "--"
+    $spDisplay = "--"
+    if ($osIndex.ContainsKey($deviceId)) {
+        $osRec = $osIndex[$deviceId]
+        $osNameVal = [string](Get-Prop $osRec 'name' '')
+        $archRaw = [string](Get-Prop $osRec 'architecture' '')
+        $osArch = if ($archRaw) { "($archRaw)" } else { '' }
+        $osDisplay = "$osNameVal $osArch".Trim()
+
+        $releaseId = [string](Get-Prop $osRec 'releaseId' '')
+        if ($releaseId) {
+            $spBase = $osNameVal -replace '\s*(Enterprise|Professional|Home Premium|Home|Standard|Datacenter|Education)\s*Edition.*', ''
+            $spDisplay = "$spBase Version $releaseId $osArch".Trim()
+        }
+    }
+
+    # --- Status mapping ---
+    $statusDisplay = switch ($status) {
+        'INSTALLED' { 'Installed' }
+        'FAILED'    { 'Failed' }
+        default     { $status }
+    }
+
+    # --- Remarks (inferred from status; not returned by the API) ---
+    $remarks = switch ($status) {
+        'INSTALLED' { 'The operation completed successfully.' }
+        'FAILED'    { 'The operation failed.' }
+        default     { '--' }
+    }
+
+    # --- Uninstall support (name-based heuristic; not returned by the API) ---
+    $uninstallable = 'Supported'
+    if ($patchName -match '\.NET Framework|Malicious Software Removal|Definition Update|Antimalware|Store app|WebView2|Microsoft Edge|driver') {
+        $uninstallable = 'Not Supported'
+    }
+
+    $patchList.Add([PSCustomObject]@{
+        PatchID      = $patchId
+        BulletinID   = $bulletinId
+        Description  = $patchName
+        Status       = $statusDisplay
+        ComputerName = $computerName
+        Domain       = $domain
+        OS           = $osDisplay
+        ServicePack  = $spDisplay
+        DeployedDate = $deployedDate
+        DeployedSort = $deployedSort
+        Remarks      = $remarks
+        Uninstall    = $uninstallable
+    })
+}
+
+# Sort by date descending
+$patches = @($patchList | Sort-Object DeployedSort -Descending)
+
+Write-Host "  Processed $($patches.Count) patch records across $(@($csIndex.Keys).Count) devices."
+
+# ============================================================
+# BUILD HTML
+# ============================================================
+$sb = [System.Text.StringBuilder]::new()
+
+$i = 0
+foreach ($p in $patches) {
+    $bgAttr = ''
+    if ($i % 2 -eq 1) { $bgAttr = ' background-color: #fafaf9;' }
+
+    $statusColor = switch ($p.Status) {
+        'Installed'      { '#107c10' }
+        'Failed'         { '#d13438' }
+        default          { '#323130' }
+    }
+
+    $cell = 'padding: 6px; border-right: 1px solid #e1dfdd;'
+
+    [void]$sb.Append("<tr style=`"border-bottom: 1px solid #e1dfdd;$bgAttr`">")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.PatchID)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.BulletinID)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.Description)</td>")
+    [void]$sb.Append("<td style=`"$cell color: $statusColor; font-weight: 600;`">$(Format-Html $p.Status)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.ComputerName)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.Domain)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.OS)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.ServicePack)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.DeployedDate)</td>")
+    [void]$sb.Append("<td style=`"$cell`">$(Format-Html $p.Remarks)</td>")
+    [void]$sb.Append("<td style=`"padding: 6px;`">$(Format-Html $p.Uninstall)</td>")
+    [void]$sb.AppendLine('</tr>')
+
+    $i++
+}
+
+$rowsHtml = $sb.ToString()
+
+$installedCount = @($patches | Where-Object { $_.Status -eq 'Installed' }).Count
+$failedCount = @($patches | Where-Object { $_.Status -eq 'Failed' }).Count
+$totalCount = $patches.Count
+$deviceCount = @($patches | Select-Object -ExpandProperty ComputerName -Unique).Count
+
+# --- Assemble HTML ---
+$headerStyle = 'padding: 8px 6px; text-align: left; font-weight: 700; color: #323130; border-right: 1px solid #e1dfdd;'
+
+$htmlParts = @(
+    '<!DOCTYPE html>'
+    '<html>'
+    '<head>'
+    '<meta charset="UTF-8">'
+    '<title>Windows OS Patch Compliance Report</title>'
+    '</head>'
+    '<body style="font-family: Segoe UI, Arial, sans-serif; color: #323130; margin: 20px; background: #fff;">'
+    '<h2 style="color: #323130; margin-bottom: 4px;">Windows OS Patch Compliance Report</h2>'
+    "<p style=`"color: #605e5c; font-size: 13px; margin-top: 0;`">Generated: $reportDate &nbsp;|&nbsp; Scope: All Managed Windows Endpoints &nbsp;|&nbsp; Source: NinjaOne Patch Management &nbsp;|&nbsp; Last $DaysBack Days</p>"
+    '<table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 12px;">'
+    '<thead>'
+    '<tr style="background-color: #f3f2f1; border-bottom: 2px solid #c8c6c4;">'
+    "<th style=`"$headerStyle`">Patch&nbsp;ID</th>"
+    "<th style=`"$headerStyle`">Bulletin&nbsp;ID</th>"
+    "<th style=`"$headerStyle`">Patch Description</th>"
+    "<th style=`"$headerStyle`">Patch Status</th>"
+    "<th style=`"$headerStyle`">Computer Name</th>"
+    "<th style=`"$headerStyle`">Domain</th>"
+    "<th style=`"$headerStyle`">Operating System</th>"
+    "<th style=`"$headerStyle`">Service Pack</th>"
+    "<th style=`"$headerStyle`">Deployed Date</th>"
+    "<th style=`"$headerStyle`">Remarks</th>"
+    '<th style="padding: 8px 6px; text-align: left; font-weight: 700; color: #323130;">Patch Uninstallation</th>'
+    '</tr>'
+    '</thead>'
+    '<tbody>'
+    $rowsHtml
+    '</tbody>'
+    '</table>'
+    '<br/>'
+    "<p style=`"color: #605e5c; font-size: 12px; margin-top: 8px;`"><strong style=`"color: #323130;`">Summary:</strong> $deviceCount devices &nbsp;|&nbsp; $totalCount total patches &nbsp;|&nbsp; <span style=`"color: #107c10; font-weight: 600;`">$installedCount Installed</span> &nbsp;|&nbsp; <span style=`"color: #d13438; font-weight: 600;`">$failedCount Failed</span> &nbsp;|&nbsp; Defender definition updates excluded</p>"
+    "<p style=`"color: #605e5c; font-size: 11px;`">Remarks and Patch Uninstallation values are inferred by the report script, not returned by NinjaOne. Report generated via NinjaOne API - $reportDate</p>"
+    '</body>'
+    '</html>'
+)
+
+$html = $htmlParts -join "`n"
+
+# --- Write file ---
+$html | Out-File -FilePath $OutputPath -Encoding UTF8 -Force
+
+# Clear secrets from memory-resident variables
+$script:ClientSecretPlain = $null
+$script:Token = $null
+
+Write-Host ""
+Write-Host "============================================="
+Write-Host "Report saved to: $OutputPath"
+Write-Host "  Devices: $deviceCount | Patches: $totalCount | Installed: $installedCount | Failed: $failedCount"
+Write-Host "============================================="
