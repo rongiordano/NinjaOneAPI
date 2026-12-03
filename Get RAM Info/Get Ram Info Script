@@ -1,0 +1,79 @@
+# Map numeric SMBIOS memory type codes to readable names
+$memTypeMap = @{
+    20 = "DDR"; 21 = "DDR2"; 24 = "DDR3"; 26 = "DDR4"; 34 = "DDR5"
+}
+
+# Fallback vendor lookup by common part-number prefixes
+# (used when WMI returns a raw/garbled Manufacturer string, e.g. "80AD000080AD")
+$vendorPrefixMap = @(
+    @{ Prefix = "HM";  Vendor = "SK Hynix" }
+    @{ Prefix = "M3";  Vendor = "Samsung" }
+    @{ Prefix = "K4";  Vendor = "Samsung" }
+    @{ Prefix = "MT";  Vendor = "Micron" }
+    @{ Prefix = "CT";  Vendor = "Crucial" }
+    @{ Prefix = "KHX"; Vendor = "Kingston (HyperX)" }
+    @{ Prefix = "KVR"; Vendor = "Kingston" }
+    @{ Prefix = "CMK"; Vendor = "Corsair" }
+    @{ Prefix = "CMW"; Vendor = "Corsair" }
+)
+
+function Get-Vendor {
+    param($Manufacturer, $PartNumber)
+
+    # If Manufacturer looks like a clean vendor name, use it
+    if ($Manufacturer -and $Manufacturer -notmatch '^[0-9A-Fa-f]{8,}$' -and $Manufacturer.Trim() -ne "") {
+        return $Manufacturer.Trim()
+    }
+
+    # Otherwise fall back to part-number prefix matching
+    foreach ($entry in $vendorPrefixMap) {
+        if ($PartNumber -and $PartNumber.StartsWith($entry.Prefix)) {
+            return $entry.Vendor
+        }
+    }
+
+    return "Unknown"
+}
+
+$modules = Get-CimInstance Win32_PhysicalMemory
+
+$rows = $modules | ForEach-Object {
+    $capacityGB = [math]::Round($_.Capacity / 1GB, 1)
+    $type = $memTypeMap[[int]$_.SMBIOSMemoryType]
+    if (-not $type) { $type = "DDR?" }
+    $vendor = Get-Vendor -Manufacturer $_.Manufacturer -PartNumber $_.PartNumber
+    $partNumber = if ($_.PartNumber) { $_.PartNumber.Trim() } else { "N/A" }
+
+    [PSCustomObject]@{
+        Slot     = $_.DeviceLocator
+        Vendor   = $vendor
+        Part     = $partNumber
+        Capacity = "${capacityGB} GB"
+        Type     = $type
+        Speed    = "$($_.Speed) MHz"
+    }
+}
+
+$totalGB = [math]::Round(($modules | Measure-Object -Property Capacity -Sum).Sum / 1GB, 1)
+
+# Build a clean HTML table for the WYSIWYG custom field
+$tableRows = ($rows | ForEach-Object {
+    "<tr><td>$($_.Slot)</td><td>$($_.Vendor)</td><td>$($_.Part)</td><td>$($_.Capacity)</td><td>$($_.Type)</td><td>$($_.Speed)</td></tr>"
+}) -join ""
+
+$html = @"
+<table style='border-collapse:collapse;width:100%;font-family:Arial,sans-serif;font-size:13px'>
+<thead>
+<tr style='background:#2d2d2d;color:#fff;text-align:left'>
+<th style='padding:4px 8px'>Slot</th><th style='padding:4px 8px'>Vendor</th><th style='padding:4px 8px'>Part Number</th><th style='padding:4px 8px'>Capacity</th><th style='padding:4px 8px'>Type</th><th style='padding:4px 8px'>Speed</th>
+</tr>
+</thead>
+<tbody>
+$tableRows
+</tbody>
+</table>
+<p><strong>Total: ${totalGB} GB</strong> across $($modules.Count) module(s)</p>
+"@
+
+Write-Output "Setting custom field with RAM info..."
+ninja-property-set memoryinfo $html
