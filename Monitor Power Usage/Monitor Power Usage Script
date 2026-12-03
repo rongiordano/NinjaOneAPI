@@ -1,0 +1,206 @@
+<#
+.SYNOPSIS
+    Retrieves CPU voltage and package power and writes them to the NinjaOne custom
+    field "powerUsage".
+.NOTES
+    - Run as SYSTEM/Administrator (NinjaOne scripts run as SYSTEM by default).
+    - Requires Ninja-Property-Set, which NinjaOne injects automatically when a
+      script is run through the RMM agent (Automation > Script).
+    - Primary method: loads LibreHardwareMonitorLib.dll directly and reads the CPU
+      voltage/package power sensors in-process for this one run - no background
+      service required. The DLL is downloaded once and cached at
+      C:\ProgramData\LibreHardwareMonitorLib for future runs. Running it this way
+      (rather than as an NSSM service) avoids a known limitation: LibreHardwareMonitor's
+      GUI app uses a tray NotifyIcon that doesn't reliably run headless in Session 0,
+      so wrapping the .exe as a service is unreliable. Calling the library directly
+      sidesteps that entirely since no UI is involved.
+    - Falls back, in order, to: an existing LibreHardwareMonitor/OpenHardwareMonitor
+      WMI namespace (if one happens to be running), then battery voltage/discharge
+      rate via the root\WMI BatteryStatus class (laptops only - reports voltage and,
+      while running on battery, an approximate discharge power). Desktops/servers
+      with no battery and no readable LHM sensors have no OS-level fallback for real
+      power draw, so the script reports that plainly rather than fabricating a number.
+      Virtual machines are skipped immediately since they have no physical sensor to read.
+    - Since LibreHardwareMonitor 0.9.5, actually reading most sensors (including CPU
+      voltage/package power on many boards) requires the PawnIO kernel driver to be
+      installed - it replaced the old WinRing0 driver. Without it, the library loads
+      fine and detects the CPU, but Update() returns no readable sensors, which is
+      why this script installs PawnIO silently (idempotent) before reading.
+#>
+$ErrorActionPreference = 'Stop'
+$customFieldName = 'powerUsage'
+$voltageVolts = $null
+$powerWatts = $null
+$resultNote = $null
+# 0. VMs have no physical power/voltage sensor - bail out early with a clear message
+try {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($cs -and ($cs.Model -match 'Virtual|VMware|KVM|Hyper-V|Bochs' -or $cs.Manufacturer -match 'VMware|Xen|QEMU|innotek|Microsoft Corporation.*Virtual')) {
+        Write-Output "This appears to be a virtual machine - no physical voltage/power sensor is available."
+        exit 1
+    }
+} catch { }
+# 1. Ensure the PawnIO driver is installed - required since LibreHardwareMonitor 0.9.5
+#    for reading most hardware sensors (replaced the old WinRing0 driver).
+try {
+    $pawnIoInstalled = [bool](Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue)
+    if (-not $pawnIoInstalled) {
+        Write-Output "PawnIO driver not found - installing silently..."
+        $pawnIoInstaller = Join-Path $env:TEMP 'PawnIO_setup.exe'
+        Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $pawnIoInstaller -UseBasicParsing
+        $proc = Start-Process -FilePath $pawnIoInstaller -ArgumentList '-install', '-silent' -Wait -NoNewWindow -PassThru
+        Remove-Item -Path $pawnIoInstaller -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        if (Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue) {
+            Write-Output "PawnIO installed successfully (installer exit code $($proc.ExitCode))."
+        } else {
+            Write-Output "PawnIO installer ran (exit code $($proc.ExitCode)) but the PawnIO service was not found afterward."
+        }
+    }
+} catch {
+    Write-Output "PawnIO install check/install failed: $($_.Exception.Message)"
+}
+# 2. Primary method: load LibreHardwareMonitorLib directly and read the sensors in-process
+try {
+    $libDir = 'C:\ProgramData\LibreHardwareMonitorLib'
+    $dllPath = (Get-ChildItem -Path $libDir -Recurse -Filter 'LibreHardwareMonitorLib.dll' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    if (-not $dllPath) {
+        Write-Output "LibreHardwareMonitorLib not cached yet - downloading latest release..."
+        New-Item -ItemType Directory -Path $libDir -Force | Out-Null
+        $workDir = Join-Path $env:TEMP 'lhm-lib-dl'
+        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest' -UseBasicParsing
+        # Pin to the classic .NET Framework build - avoid any ".NET <version>" build
+        # (e.g. "LibreHardwareMonitor.NET.10.zip"), which targets a runtime Windows
+        # PowerShell 5.1 (.NET Framework) cannot load and causes a
+        # ReflectionTypeLoadException on Add-Type.
+        $asset = $release.assets | Where-Object { $_.name -match '^LibreHardwareMonitor\.zip$' } | Select-Object -First 1
+        if (-not $asset) { $asset = $release.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch '\.NET' } | Select-Object -First 1 }
+        if (-not $asset) { throw "Could not find a Framework-compatible LibreHardwareMonitor .zip asset in the latest GitHub release." }
+        $zipPath = Join-Path $workDir 'lhm.zip'
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+        # Extract the full release into the cache dir (preserving structure) so every
+        # sibling dependency DLL (System.Management, System.IO.Ports, HidSharp, the
+        # native driver files, etc.) sits alongside LibreHardwareMonitorLib.dll and can
+        # be resolved when it's loaded.
+        Expand-Archive -Path $zipPath -DestinationPath $libDir -Force
+        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        $dllPath = (Get-ChildItem -Path $libDir -Recurse -Filter 'LibreHardwareMonitorLib.dll' | Select-Object -First 1).FullName
+        if (-not $dllPath) { throw "LibreHardwareMonitorLib.dll not found after extracting $($asset.name)." }
+        Write-Output "LibreHardwareMonitorLib cached at $dllPath."
+    }
+    $dllDir = Split-Path -Path $dllPath -Parent
+    # Sibling dependencies (System.Management.dll, System.IO.Ports.dll, HidSharp.dll,
+    # etc.) live next to the main DLL but Add-Type won't probe that folder on its own -
+    # resolve them explicitly.
+    $resolveHandler = [System.ResolveEventHandler] {
+        param($resolveSender, $resolveArgs)
+        $asmFile = Join-Path $dllDir (($resolveArgs.Name -split ',')[0] + '.dll')
+        if (Test-Path $asmFile) { return [System.Reflection.Assembly]::LoadFrom($asmFile) }
+        return $null
+    }
+    [System.AppDomain]::CurrentDomain.add_AssemblyResolve($resolveHandler)
+    Get-ChildItem -Path $dllDir -Filter '*.dll' | ForEach-Object { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+    Add-Type -Path $dllPath
+    $computer = New-Object -TypeName LibreHardwareMonitor.Hardware.Computer
+    $computer.IsCpuEnabled = $true
+    $computer.IsMotherboardEnabled = $true
+    $computer.Open()
+    $allHardware = @()
+    foreach ($hw in $computer.Hardware) {
+        $hw.Update()
+        $allHardware += $hw
+        foreach ($sub in $hw.SubHardware) {
+            $sub.Update()
+            $allHardware += $sub
+        }
+    }
+    $voltageReadings = @()
+    $powerReadings = @()
+    foreach ($hw in $allHardware) {
+        foreach ($sensor in $hw.Sensors) {
+            if ($null -eq $sensor.Value) { continue }
+            if ($sensor.SensorType -eq [LibreHardwareMonitor.Hardware.SensorType]::Voltage) {
+                $voltageReadings += [PSCustomObject]@{ Name = $sensor.Name; Value = [double]$sensor.Value }
+            }
+            if ($sensor.SensorType -eq [LibreHardwareMonitor.Hardware.SensorType]::Power) {
+                $powerReadings += [PSCustomObject]@{ Name = $sensor.Name; Value = [double]$sensor.Value }
+            }
+        }
+    }
+    $computer.Close()
+    $vSensor = $voltageReadings | Where-Object { $_.Name -match 'CPU Core|VCore|Core #1' } | Select-Object -First 1
+    if (-not $vSensor) { $vSensor = $voltageReadings | Select-Object -First 1 }
+    if ($vSensor) { $voltageVolts = [math]::Round($vSensor.Value, 3) }
+    $pSensor = $powerReadings | Where-Object { $_.Name -match 'CPU Package|Package' } | Select-Object -First 1
+    if (-not $pSensor) { $pSensor = $powerReadings | Select-Object -First 1 }
+    if ($pSensor) { $powerWatts = [math]::Round($pSensor.Value, 2) }
+    if ($voltageVolts -or $powerWatts) {
+        $resultNote = "Read directly via LibreHardwareMonitorLib."
+        Write-Output "Read CPU voltage/power directly via LibreHardwareMonitorLib."
+    } else {
+        Write-Output "LibreHardwareMonitorLib loaded but reported no voltage/power sensors for this hardware."
+    }
+} catch {
+    Write-Output "Direct LibreHardwareMonitorLib read failed: $($_.Exception.Message)"
+    $loaderEx = $_.Exception
+    if ($loaderEx -is [System.Management.Automation.MethodInvocationException]) { $loaderEx = $loaderEx.InnerException }
+    if ($loaderEx.LoaderExceptions) {
+        foreach ($le in $loaderEx.LoaderExceptions) { Write-Output "  LoaderException: $($le.Message)" }
+    }
+}
+# 3. Fall back to an already-running LibreHardwareMonitor/OpenHardwareMonitor WMI namespace
+if (-not $voltageVolts -and -not $powerWatts) {
+    foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
+        if ($voltageVolts -or $powerWatts) { break }
+        try {
+            $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue
+            if ($sensors) {
+                $vRow = $sensors | Where-Object { $_.SensorType -eq 'Voltage' -and $_.Name -match 'CPU Core|Core' } | Select-Object -First 1
+                $pRow = $sensors | Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'CPU Package|Package' } | Select-Object -First 1
+                if ($vRow) { $voltageVolts = [math]::Round($vRow.Value, 3) }
+                if ($pRow) { $powerWatts = [math]::Round($pRow.Value, 2) }
+                if ($voltageVolts -or $powerWatts) {
+                    $resultNote = "Read from $ns WMI namespace."
+                    Write-Output "Read CPU voltage/power from $ns WMI namespace."
+                }
+            }
+        } catch { }
+    }
+}
+# 4. Fall back to battery voltage/discharge rate (laptops only) via root\WMI BatteryStatus.
+#    DischargeRate is only meaningful while running on battery power, and this is only
+#    battery voltage/power, not whole-system draw - flagged as such in the note.
+if (-not $voltageVolts -and -not $powerWatts) {
+    try {
+        $battery = Get-CimInstance -Namespace 'root\WMI' -ClassName BatteryStatus -ErrorAction Stop | Select-Object -First 1
+        if ($battery) {
+            if ($battery.Voltage) { $voltageVolts = [math]::Round($battery.Voltage / 1000, 3) }
+            if ($battery.Discharging -and $battery.DischargeRate) { $powerWatts = [math]::Round($battery.DischargeRate / 1000, 2) }
+            if ($voltageVolts -or $powerWatts) {
+                $resultNote = "Battery voltage/discharge rate (laptop only, not whole-system draw)."
+                Write-Output "Read battery voltage/discharge rate via root\WMI BatteryStatus."
+            }
+        }
+    } catch {
+        Write-Output "Battery status (root\WMI BatteryStatus) read failed: $($_.Exception.Message)"
+    }
+}
+if ($null -eq $voltageVolts -and $null -eq $powerWatts) {
+    Write-Output "Could not determine voltage or power usage on this device through any available method."
+    exit 1
+}
+$voltageFormatted = if ($null -ne $voltageVolts) { "$voltageVolts V" } else { "N/A" }
+$powerFormatted = if ($null -ne $powerWatts) { "$powerWatts W" } else { "N/A" }
+$resultText = "Voltage: $voltageFormatted | Power: $powerFormatted"
+if ($resultNote) { $resultText += " ($resultNote)" }
+Write-Output $resultText
+try {
+    Ninja-Property-Set $customFieldName $resultText
+    Write-Output "Custom field '$customFieldName' updated successfully."
+} catch {
+    Write-Output "Failed to write to Ninja custom field '$customFieldName': $($_.Exception.Message)"
+    exit 1
+}
+exit 0
