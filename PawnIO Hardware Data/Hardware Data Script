@@ -1,0 +1,444 @@
+<#
+.SYNOPSIS
+    Reads motherboard, CPU, GPU, and storage sensor data via PawnIO and
+    LibreHardwareMonitorLib, and writes a formatted HTML summary to a NinjaOne
+    WYSIWYG device custom field.
+
+.DESCRIPTION
+    Reports, where available on the hardware:
+      - Motherboard : fan speeds (RPM), voltages (V), onboard temperatures (C)
+      - CPU         : core/package temperatures (C), clock speeds (MHz), total/peak load (%)
+      - GPU         : fan speeds (RPM), core/memory temperatures (C)
+      - Storage     : drive temperatures (C)
+
+    Output is grouped under a heading per hardware category, with a bulleted list
+    per reading type, rendered as HTML for the WYSIWYG field. Categories with
+    nothing detected are omitted rather than padded with placeholder values.
+
+    A few noisy or low-value sensors are deliberately dropped:
+      - CPU "Distance to TjMax" sensors (headroom to throttle, not a temperature)
+      - Per-hardware-thread load sensors (only CPU Total and CPU Core Max are kept)
+      - Storage Warning/Critical Temperature (static configured limits, not live readings)
+
+    HOW IT WORKS
+      1. Exits early on virtual machines (no physical sensors).
+      2. Installs the PawnIO kernel driver silently if it is not present
+         (required by LibreHardwareMonitor 0.9.5+ to read most sensors).
+      3. Downloads LibreHardwareMonitorLib once, caches it in
+         C:\ProgramData\LibreHardwareMonitorLib, and reads sensors in-process.
+      4. Falls back to an already-running LibreHardwareMonitor / OpenHardwareMonitor
+         WMI namespace if the direct read returns nothing.
+      5. Builds the HTML report and writes it to the custom field.
+
+.PARAMETER CustomFieldName
+    Name of the NinjaOne WYSIWYG device custom field to write to.
+    Use the field's "Name" (the API/script name), not its display label.
+    Resolution order: this parameter, then the Ninja script variable / environment
+    variable "customFieldName", then the default "pawnIoHardwareData".
+
+.PARAMETER OutputOnly
+    Read the sensors and print the HTML to the script output, but do NOT write to
+    any custom field. Useful for testing, or for running outside the NinjaOne agent.
+    Can also be enabled with a Ninja checkbox script variable named "outputOnly".
+
+.EXAMPLE
+    .\Get-PawnIoHardwareData.ps1
+
+    Run with defaults. Writes to the custom field "pawnIoHardwareData".
+    This is what a NinjaOne automation policy or scheduled script does if you
+    configure no parameters or script variables.
+
+.EXAMPLE
+    .\Get-PawnIoHardwareData.ps1 -CustomFieldName 'hardwareSensors'
+
+    Write to a custom field with a different name.
+
+.EXAMPLE
+    .\Get-PawnIoHardwareData.ps1 -OutputOnly
+
+    Test run: reads sensors and prints the HTML, writes nothing to NinjaOne.
+    Run this from an elevated PowerShell window on any Windows machine to check
+    that sensors are readable before deploying through NinjaOne.
+
+.EXAMPLE
+    # NinjaOne script variables (Administration > Library > Automation > your script)
+    #   Name: customFieldName   Type: String/Text   Value: hardwareSensors
+    #   Name: outputOnly        Type: Checkbox      Value: unchecked (checked = test mode)
+
+    Ninja exposes script variables to the script as environment variables, so the
+    field name can be changed per run or per policy without editing the script.
+
+.NOTES
+    SETUP (one time, before first use in NinjaOne)
+      1. Create the custom field
+         Administration > Devices > Global Custom Fields (or Role Custom Fields)
+           Type       : WYSIWYG
+           Name       : pawnIoHardwareData  (or your own name; pass it via -CustomFieldName)
+           Permissions: Automations = Read/Write (the script must be able to write it)
+         Add the field to the role(s) of the devices you will target if you use
+         role custom fields.
+      2. Create the script
+         Administration > Library > Automation > Add > New Script
+           Language : PowerShell
+           OS       : Windows
+           Run As   : System
+         Paste this file's contents. Optionally add the script variables shown in
+         the examples above.
+      3. Run it on a device (or schedule it with a scheduled task / automation
+         policy) and open the device's custom fields to see the formatted output.
+
+    REQUIREMENTS
+      - Windows PowerShell 5.1 or newer, run as SYSTEM or local Administrator.
+      - Physical hardware (virtual machines exit with code 1).
+      - Outbound HTTPS to github.com, api.github.com and objects.githubusercontent.com
+        on the first run (PawnIO installer and LibreHardwareMonitor download). After
+        the first run the library is cached locally. PawnIO is only downloaded if
+        it is not already installed.
+      - NinjaOne agent cmdlets (Set-NinjaProperty, or the legacy Ninja-Property-Set)
+        for the custom field write. Without them, use -OutputOnly.
+
+    EXIT CODES
+      0 - Sensors read and (unless -OutputOnly) the custom field was updated.
+      1 - Virtual machine, no readable sensors, invalid field name, or the custom
+          field write failed.
+
+    SECURITY AND DEPLOYMENT NOTES
+      - Installs PawnIO, a signed kernel driver. Review and approve this for your
+        environment first. EDR products may flag or block it; allowlist as needed.
+      - Downloads track the "latest" GitHub releases. For tighter control, host
+        the PawnIO installer and the LibreHardwareMonitor zip internally and
+        point the two download URLs below at your own location.
+      - Unauthenticated GitHub API calls are limited to 60/hour per public IP.
+        Many first-time runs behind one NAT at the same moment can hit this.
+      - Sensor coverage varies by board, GPU and drive vendor. Missing categories
+        are normal on some OEM hardware.
+
+    See Get-PawnIoHardwareData-Documentation.md for full documentation.
+#>
+
+[CmdletBinding()]
+param(
+    [string]$CustomFieldName,
+    [switch]$OutputOnly
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Resolve settings: parameter > Ninja script variable (environment variable) > default
+if (-not $CustomFieldName) {
+    $CustomFieldName = if ($env:customFieldName) { $env:customFieldName } else { 'pawnIoHardwareData' }
+}
+if (-not $OutputOnly -and $env:outputOnly -match '^(true|1|yes)$') { $OutputOnly = $true }
+
+if ($CustomFieldName -match '\s') {
+    Write-Output "Invalid custom field name '$CustomFieldName'. Use the field's Name (no spaces), not its display label."
+    exit 1
+}
+
+$maxFieldLength = 150000   # WYSIWYG fields accept up to ~199,999 characters
+$degree = [char]0x00B0     # avoid embedding a literal non-ASCII character in the script file
+
+# Composite keys avoid collisions between e.g. "Motherboard Temps" and "CPU Temps";
+# display labels (used only within a hardware heading) are separate below.
+$buckets = [ordered]@{
+    'MB_Fans'       = @()
+    'MB_Voltages'   = @()
+    'MB_Temps'      = @()
+    'CPU_Temps'     = @()
+    'CPU_Clocks'    = @()
+    'CPU_Load'      = @()
+    'GPU_Fans'      = @()
+    'GPU_Temps'     = @()
+    'Storage_Temps' = @()
+}
+$bucketLabels = @{
+    'MB_Fans'       = 'Fan Speeds (RPM)'
+    'MB_Voltages'   = 'Voltages (V)'
+    'MB_Temps'      = "Temperatures ($degree`C)"
+    'CPU_Temps'     = "Temperatures ($degree`C)"
+    'CPU_Clocks'    = 'Clock Speeds (MHz)'
+    'CPU_Load'      = 'Load (%)'
+    'GPU_Fans'      = 'Fan Speeds (RPM)'
+    'GPU_Temps'     = "Temperatures ($degree`C)"
+    'Storage_Temps' = "Temperatures ($degree`C)"
+}
+$groups = [ordered]@{
+    'Motherboard' = @('MB_Fans', 'MB_Voltages', 'MB_Temps')
+    'CPU'         = @('CPU_Temps', 'CPU_Clocks', 'CPU_Load')
+    'GPU'         = @('GPU_Fans', 'GPU_Temps')
+    'Storage'     = @('Storage_Temps')
+}
+
+function Add-Reading {
+    param([string]$Bucket, [string]$Name, [double]$Value, [int]$Decimals = 1)
+    $rounded = [math]::Round($Value, $Decimals)
+    $buckets[$Bucket] += "$Name`: $rounded"
+}
+
+function Get-ReadingCount {
+    ($buckets.Values | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
+}
+
+function Write-NinjaField {
+    param([string]$Name, [string]$Value)
+    if (Get-Command Set-NinjaProperty -ErrorAction SilentlyContinue) {
+        Set-NinjaProperty -Name $Name -Value $Value -Type 'WYSIWYG'
+    } elseif (Get-Command Ninja-Property-Set -ErrorAction SilentlyContinue) {
+        Ninja-Property-Set $Name $Value
+    } else {
+        throw "Neither Set-NinjaProperty nor Ninja-Property-Set is available in this session. Run through the NinjaOne agent, or use -OutputOnly."
+    }
+}
+
+# 0. VMs have no physical sensors to read - bail out early with a clear message
+try {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($cs -and ($cs.Model -match 'Virtual|VMware|KVM|Hyper-V|Bochs' -or $cs.Manufacturer -match 'VMware|Xen|QEMU|innotek|Microsoft Corporation.*Virtual')) {
+        Write-Output "This appears to be a virtual machine - no physical hardware sensors are available."
+        exit 1
+    }
+} catch { }
+
+# 1. Ensure the PawnIO driver is installed - required since LibreHardwareMonitor 0.9.5
+#    for reading most hardware sensors (replaced the old WinRing0 driver).
+#    To host the installer internally, change the -Uri below.
+$pawnIoInstalled = $false
+try {
+    $pawnIoInstalled = [bool](Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue)
+    if (-not $pawnIoInstalled) {
+        Write-Output "PawnIO driver not found - installing silently..."
+        $pawnIoInstaller = Join-Path $env:TEMP 'PawnIO_setup.exe'
+        Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $pawnIoInstaller -UseBasicParsing
+        $proc = Start-Process -FilePath $pawnIoInstaller -ArgumentList '-install', '-silent' -Wait -NoNewWindow -PassThru
+        Remove-Item -Path $pawnIoInstaller -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $pawnIoInstalled = [bool](Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue)
+        if ($pawnIoInstalled) {
+            Write-Output "PawnIO installed successfully (installer exit code $($proc.ExitCode))."
+        } else {
+            Write-Output "PawnIO installer ran (exit code $($proc.ExitCode)) but the PawnIO service was not found afterward."
+        }
+    }
+} catch {
+    Write-Output "PawnIO install check/install failed: $($_.Exception.Message)"
+}
+
+# 2. Primary method: load LibreHardwareMonitorLib directly and read sensors in-process.
+#    The library is downloaded once and cached; to host it internally, replace the
+#    GitHub release lookup below with a direct download of your own zip.
+$primarySucceeded = $false
+try {
+    $libDir = 'C:\ProgramData\LibreHardwareMonitorLib'
+    $dllPath = (Get-ChildItem -Path $libDir -Recurse -Filter 'LibreHardwareMonitorLib.dll' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    if (-not $dllPath) {
+        Write-Output "LibreHardwareMonitorLib not cached yet - downloading latest release..."
+        New-Item -ItemType Directory -Path $libDir -Force | Out-Null
+        $workDir = Join-Path $env:TEMP 'lhm-lib-dl'
+        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest' -UseBasicParsing
+        # Pin to the classic .NET Framework build - avoid any ".NET <version>" build
+        # (e.g. "LibreHardwareMonitor.NET.10.zip"), which targets a runtime Windows
+        # PowerShell 5.1 (.NET Framework) cannot load and causes a
+        # ReflectionTypeLoadException on Add-Type.
+        $asset = $release.assets | Where-Object { $_.name -match '^LibreHardwareMonitor\.zip$' } | Select-Object -First 1
+        if (-not $asset) { $asset = $release.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch '\.NET' } | Select-Object -First 1 }
+        if (-not $asset) { throw "Could not find a Framework-compatible LibreHardwareMonitor .zip asset in the latest GitHub release." }
+        $zipPath = Join-Path $workDir 'lhm.zip'
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+        # Extract the full release into the cache dir (preserving structure) so every
+        # sibling dependency DLL (System.Management, System.IO.Ports, HidSharp, the
+        # native driver files, etc.) sits alongside LibreHardwareMonitorLib.dll and can
+        # be resolved when it's loaded.
+        Expand-Archive -Path $zipPath -DestinationPath $libDir -Force
+        Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        $dllPath = (Get-ChildItem -Path $libDir -Recurse -Filter 'LibreHardwareMonitorLib.dll' | Select-Object -First 1).FullName
+        if (-not $dllPath) { throw "LibreHardwareMonitorLib.dll not found after extracting $($asset.name)." }
+        Write-Output "LibreHardwareMonitorLib cached at $dllPath."
+    }
+    $dllDir = Split-Path -Path $dllPath -Parent
+    # Sibling dependencies (System.Management.dll, System.IO.Ports.dll, HidSharp.dll,
+    # etc.) live next to the main DLL but Add-Type won't probe that folder on its own -
+    # resolve them explicitly.
+    $resolveHandler = [System.ResolveEventHandler] {
+        param($resolveSender, $resolveArgs)
+        $asmFile = Join-Path $dllDir (($resolveArgs.Name -split ',')[0] + '.dll')
+        if (Test-Path $asmFile) { return [System.Reflection.Assembly]::LoadFrom($asmFile) }
+        return $null
+    }
+    [System.AppDomain]::CurrentDomain.add_AssemblyResolve($resolveHandler)
+    Get-ChildItem -Path $dllDir -Filter '*.dll' | ForEach-Object { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+    Add-Type -Path $dllPath
+
+    $computer = New-Object -TypeName LibreHardwareMonitor.Hardware.Computer
+    $computer.IsCpuEnabled         = $true
+    $computer.IsMotherboardEnabled = $true
+    $computer.IsControllerEnabled  = $true
+    $computer.IsGpuEnabled         = $true
+    $computer.IsStorageEnabled     = $true
+    $computer.Open()
+
+    $allHardware = @()
+    foreach ($hw in $computer.Hardware) {
+        $hw.Update()
+        $allHardware += $hw
+        foreach ($sub in $hw.SubHardware) {
+            $sub.Update()
+            $allHardware += $sub
+        }
+    }
+
+    foreach ($hw in $allHardware) {
+        $isMb      = $hw.HardwareType -in @([LibreHardwareMonitor.Hardware.HardwareType]::Motherboard, [LibreHardwareMonitor.Hardware.HardwareType]::SuperIO)
+        $isCpu     = $hw.HardwareType -eq [LibreHardwareMonitor.Hardware.HardwareType]::Cpu
+        $isGpu     = $hw.HardwareType.ToString() -match 'Gpu'
+        $isStorage = $hw.HardwareType -eq [LibreHardwareMonitor.Hardware.HardwareType]::Storage
+        if (-not ($isMb -or $isCpu -or $isGpu -or $isStorage)) { continue }
+
+        foreach ($sensor in $hw.Sensors) {
+            if ($null -eq $sensor.Value) { continue }
+            $val = [double]$sensor.Value
+            switch ($sensor.SensorType) {
+                ([LibreHardwareMonitor.Hardware.SensorType]::Fan) {
+                    if ($isMb)  { Add-Reading -Bucket 'MB_Fans'  -Name $sensor.Name -Value $val -Decimals 0 }
+                    if ($isGpu) { Add-Reading -Bucket 'GPU_Fans' -Name $sensor.Name -Value $val -Decimals 0 }
+                }
+                ([LibreHardwareMonitor.Hardware.SensorType]::Voltage) {
+                    if ($isMb) { Add-Reading -Bucket 'MB_Voltages' -Name $sensor.Name -Value $val -Decimals 3 }
+                }
+                ([LibreHardwareMonitor.Hardware.SensorType]::Temperature) {
+                    if ($isMb)      { Add-Reading -Bucket 'MB_Temps'  -Name $sensor.Name -Value $val -Decimals 1 }
+                    if ($isCpu -and $sensor.Name -notmatch 'Distance to TjMax') {
+                        Add-Reading -Bucket 'CPU_Temps' -Name $sensor.Name -Value $val -Decimals 1
+                    }
+                    if ($isGpu) { Add-Reading -Bucket 'GPU_Temps' -Name $sensor.Name -Value $val -Decimals 1 }
+                    if ($isStorage -and $sensor.Name -notmatch 'Warning Temperature|Critical Temperature') {
+                        Add-Reading -Bucket 'Storage_Temps' -Name $sensor.Name -Value $val -Decimals 1
+                    }
+                }
+                ([LibreHardwareMonitor.Hardware.SensorType]::Clock) {
+                    if ($isCpu) { Add-Reading -Bucket 'CPU_Clocks' -Name $sensor.Name -Value $val -Decimals 0 }
+                }
+                ([LibreHardwareMonitor.Hardware.SensorType]::Load) {
+                    # Keep only the two headline numbers - per-hardware-thread load
+                    # sensors (e.g. "CPU Core #1 Thread #2") are too granular to be
+                    # useful here and roughly double the list for no real insight.
+                    if ($isCpu -and $sensor.Name -match '^CPU Total$|^CPU Core Max$') {
+                        Add-Reading -Bucket 'CPU_Load' -Name $sensor.Name -Value $val -Decimals 1
+                    }
+                }
+            }
+        }
+    }
+    $computer.Close()
+
+    if ((Get-ReadingCount) -gt 0) {
+        $primarySucceeded = $true
+        Write-Output "Read hardware sensors directly via LibreHardwareMonitorLib."
+    } else {
+        Write-Output "LibreHardwareMonitorLib loaded but reported no readable sensors for this hardware."
+    }
+} catch {
+    Write-Output "Direct LibreHardwareMonitorLib read failed: $($_.Exception.Message)"
+    $loaderEx = $_.Exception
+    if ($loaderEx -is [System.Management.Automation.MethodInvocationException]) { $loaderEx = $loaderEx.InnerException }
+    if ($loaderEx.LoaderExceptions) {
+        foreach ($le in $loaderEx.LoaderExceptions) { Write-Output "  LoaderException: $($le.Message)" }
+    }
+}
+
+# 3. Fall back to an already-running LibreHardwareMonitor/OpenHardwareMonitor WMI namespace.
+#    That namespace's Sensor class doesn't expose parent hardware type directly, so
+#    hardware is inferred from the sensor's Identifier path (e.g. "/gpu-nvidia/0/...",
+#    "/hdd/0/...", "/lpc/nct6798d/..." for motherboard SuperIO chips, "/cpu/0/...").
+if (-not $primarySucceeded) {
+    foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
+        try {
+            $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue
+            if (-not $sensors) { continue }
+            foreach ($sensor in $sensors) {
+                $id = [string]$sensor.Identifier
+                $isMb      = $id -match '/lpc/|/mainboard/'
+                $isCpu     = $id -match '/cpu/'
+                $isGpu     = $id -match '/gpu'
+                $isStorage = $id -match '/hdd/|/nvme/'
+                if (-not ($isMb -or $isCpu -or $isGpu -or $isStorage)) { continue }
+                switch ($sensor.SensorType) {
+                    'Fan' {
+                        if ($isMb)  { Add-Reading -Bucket 'MB_Fans'  -Name $sensor.Name -Value $sensor.Value -Decimals 0 }
+                        if ($isGpu) { Add-Reading -Bucket 'GPU_Fans' -Name $sensor.Name -Value $sensor.Value -Decimals 0 }
+                    }
+                    'Voltage' { if ($isMb) { Add-Reading -Bucket 'MB_Voltages' -Name $sensor.Name -Value $sensor.Value -Decimals 3 } }
+                    'Temperature' {
+                        if ($isMb)  { Add-Reading -Bucket 'MB_Temps' -Name $sensor.Name -Value $sensor.Value -Decimals 1 }
+                        if ($isCpu -and $sensor.Name -notmatch 'Distance to TjMax') {
+                            Add-Reading -Bucket 'CPU_Temps' -Name $sensor.Name -Value $sensor.Value -Decimals 1
+                        }
+                        if ($isGpu) { Add-Reading -Bucket 'GPU_Temps' -Name $sensor.Name -Value $sensor.Value -Decimals 1 }
+                        if ($isStorage -and $sensor.Name -notmatch 'Warning Temperature|Critical Temperature') {
+                            Add-Reading -Bucket 'Storage_Temps' -Name $sensor.Name -Value $sensor.Value -Decimals 1
+                        }
+                    }
+                    'Clock' { if ($isCpu) { Add-Reading -Bucket 'CPU_Clocks' -Name $sensor.Name -Value $sensor.Value -Decimals 0 } }
+                    'Load'  {
+                        if ($isCpu -and $sensor.Name -match '^CPU Total$|^CPU Core Max$') {
+                            Add-Reading -Bucket 'CPU_Load' -Name $sensor.Name -Value $sensor.Value -Decimals 1
+                        }
+                    }
+                }
+            }
+            if ((Get-ReadingCount) -gt 0) {
+                Write-Output "Read hardware sensors from $ns WMI namespace."
+                break
+            }
+        } catch { }
+    }
+}
+
+if ((Get-ReadingCount) -eq 0) {
+    Write-Output "Could not read any motherboard/CPU/GPU/storage sensors on this device through any available method."
+    exit 1
+}
+
+# Build the formatted HTML report: one heading per hardware category, one bulleted
+# list per reading type within it. Categories/subsections with nothing detected are
+# omitted entirely rather than padded with placeholder values.
+$sections = @()
+foreach ($groupName in $groups.Keys) {
+    $groupHtml = ''
+    foreach ($bucketKey in $groups[$groupName]) {
+        if ($buckets[$bucketKey].Count -gt 0) {
+            $label = $bucketLabels[$bucketKey]
+            $items = ($buckets[$bucketKey] | ForEach-Object { "<li>$_</li>" }) -join ''
+            $groupHtml += "<p style='margin:6px 0 2px 0;'><strong>$label</strong></p><ul style='margin:0 0 8px 0;padding-left:20px;'>$items</ul>"
+        }
+    }
+    if ($groupHtml) {
+        $sections += "<h3 style='margin:14px 0 4px 0;'>$groupName</h3>$groupHtml"
+    }
+}
+# Trim whole sections (never mid-tag) if this somehow got long enough to approach
+# the WYSIWYG field's character limit.
+while ((($sections -join '').Length -gt $maxFieldLength) -and $sections.Count -gt 1) {
+    $sections = $sections[0..($sections.Count - 2)]
+    $sections += "<p><em>(remaining sections omitted - output exceeded the field's character limit)</em></p>"
+}
+$resultHtml = $sections -join ''
+
+Write-Output "----- $CustomFieldName (rendered as HTML in the WYSIWYG field) -----"
+Write-Output $resultHtml
+Write-Output "------------------------------------------------------------------------"
+
+if ($OutputOnly) {
+    Write-Output "OutputOnly set - skipped writing to custom field '$CustomFieldName'."
+    exit 0
+}
+
+try {
+    Write-NinjaField -Name $CustomFieldName -Value $resultHtml
+    Write-Output "Custom field '$CustomFieldName' updated successfully."
+} catch {
+    Write-Output "Failed to write to Ninja custom field '$CustomFieldName': $($_.Exception.Message)"
+    exit 1
+}
+exit 0
